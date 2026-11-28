@@ -82,7 +82,7 @@ SGLang: `SGLANG_EXTERNAL_MODEL_PACKAGE=pome.instrument.sglang_ext` при зап
 
 - vLLM-плагин: honest path VERIFIED-SOFT; подмена весов, свап токенов, replay, rebinding → REJECTED (см. `examples/gpu_poc/RESULTS.md`).
 - Overhead захвата: ~0% против stock vLLM (A4000, Qwen3-0.6B и Qwen3-8B-AWQ, c=1–16, включая контекст 112k токенов; steady-state decode).
-- SGLang-адаптер: 16/16 VERIFIED под CUDA-графами (0.5.10.post1).
+- SGLang-адаптер: 16/16 VERIFIED под CUDA-графами (0.5.10.post1); overhead +2–5% (A4000, Qwen3-0.6B, c=1–8).
 - 46 unit-тестов, включая негативные векторы атак (`tests/test_negative_vectors.py`).
 
 В работе: Tier FULL (NRAS-бэкенд), публичный реестр как сервис.

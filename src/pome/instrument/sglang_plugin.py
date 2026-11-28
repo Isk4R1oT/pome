@@ -13,8 +13,11 @@ changes, CUDA-graph safe, fail-closed (a capture error never breaks serving).
   (possibly CUDA-graph-captured) forward — replay-safe by construction:
   capture records buffer addresses, replay uses whatever indices they hold.
 - Snapshot: `ModelRunner.forward` pre-hook plans the step's row set on CPU
-  from the ForwardBatch (mode, req_pool_indices, extend lens, spec
-  draft_token_num) and pushes gather indices into the shared buffer.
+  from the ForwardBatch (mode, host-side pool slots, extend lens, spec
+  draft_token_num) and pushes gather indices into the shared buffer. Pool
+  slots arrive as plain ints attached to the batch in the scheduler thread —
+  the GPU `req_pool_indices` tensor is never read back (a .cpu() there
+  syncs the worker on the in-flight forward every step).
   Draft-worker runners (EAGLE) are skipped: only target-model rows are
   proof material.
 - Attribution: request ids ride the engine's own objects —
@@ -174,7 +177,7 @@ def _ingest_rows(rows: np.ndarray, step: _Step) -> None:
             if pids is not None:
                 stream.prompt_hash = _prompt_hash(pids)
         stream.add(rows[i], positions[i] if i < len(positions) else None)
-        if stream.prompt_hash is not None and stream.adds % 4 == 0:
+        if stream.prompt_hash is not None and stream.adds % 16 == 0:
             _flush_async(stream)
 
 
@@ -258,14 +261,6 @@ def _lazy_buffers(yf: Any) -> bool:
     return True
 
 
-def _np(x: Any) -> np.ndarray:
-    if hasattr(x, "cpu"):
-        x = x.cpu()
-    if hasattr(x, "numpy"):
-        x = x.numpy()
-    return np.asarray(x)
-
-
 def _is_last_pp_rank(runner: Any) -> bool:
     last = True
     with suppress(Exception):
@@ -287,7 +282,12 @@ def _snapshot(runner: Any, forward_batch: Any) -> None:
     rids = getattr(forward_batch, "pome_rids", None)
     if not rids:
         return
-    slots = _np(forward_batch.req_pool_indices).reshape(-1).astype(np.int64)
+    host_slots = getattr(forward_batch, "pome_slots", None)
+    if not host_slots:
+        return  # no host-side attribution; NEVER read req_pool_indices here —
+        # it lives on the GPU and a .cpu() syncs the worker on the in-flight
+        # forward every step (measured 13ms/step on the vLLM side)
+    slots = np.asarray(host_slots, dtype=np.int64).reshape(-1)
     if slots.size == 0:
         return
     mode = getattr(getattr(forward_batch, "forward_mode", None), "name", "")
@@ -484,9 +484,14 @@ def _patch_schedule_batch() -> None:
     def wrapped(self: Any, *args: Any, **kwargs: Any) -> Any:
         mwb = original(self, *args, **kwargs)
         with suppress(Exception):
-            # rids ride the engine's own batch object into the worker thread —
-            # no shared mutable state under the overlap scheduler
+            # rids and pool slots ride the engine's own batch object into the
+            # worker thread — no shared mutable state under the overlap
+            # scheduler. Slots come from the HOST-side Req objects: reading
+            # them off forward_batch.req_pool_indices would .cpu()-sync the
+            # worker on the in-flight forward every step (the exact stall the
+            # vLLM plugin had).
             mwb.pome_rids = [str(r.rid) for r in self.reqs]
+            mwb.pome_slots = [int(r.req_pool_idx) for r in self.reqs]
         return mwb
 
     wrapped._pome_patched = True  # type: ignore[attr-defined]
@@ -504,11 +509,14 @@ def _patch_forward_batch() -> None:
         ret = original(batch, model_runner, *args, **kwargs)
         with suppress(Exception):
             rids = getattr(batch, "pome_rids", None)
+            slots = getattr(batch, "pome_slots", None)
             if rids is None:
                 reqs = getattr(batch, "reqs", None)  # spec v1: ScheduleBatch passed directly
                 if reqs is not None:
                     rids = [str(r.rid) for r in reqs]
+                    slots = [int(r.req_pool_idx) for r in reqs]
             ret.pome_rids = rids
+            ret.pome_slots = slots
             lens = getattr(batch, "extend_seq_lens", None)
             if lens is None:
                 lens = getattr(batch, "extend_lens", None)
