@@ -1,0 +1,14 @@
+{
+  "ok": true,
+  "results": {
+    "honest": "VERIFIED-SOFT",
+    "weight_substitution": "REJECTED",
+    "token_swap": "REJECTED",
+    "replay_first": "VERIFIED-SOFT",
+    "replay_second": "REJECTED",
+    "request_rebinding": "REJECTED"
+  },
+  "reference_rows_s": 6.37,
+  "n_chunks": 4,
+  "tokens": 128
+}

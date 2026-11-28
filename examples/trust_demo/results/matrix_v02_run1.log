@@ -1,0 +1,54 @@
+=== honest ===
+honest tiers: VERIFIED-SOFT VERIFIED-SOFT VERIFIED-SOFT VERIFIED-SOFT
+counters: {'requests': 4, 'verified_soft': 4, 'rejected': 0, 'degraded': 0, 'canaries': 0, 'canary_failed': 0}
+=== ghost ===
+ghost tiers: REJECTED REJECTED REJECTED REJECTED
+counters: {'requests': 4, 'verified_soft': 0, 'rejected': 4, 'degraded': 0, 'canaries': 0, 'canary_failed': 0}
+=== posthoc ===
+posthoc tiers: VERIFIED-SOFT VERIFIED-SOFT VERIFIED-SOFT
+counters: {'requests': 3, 'verified_soft': 3, 'rejected': 0, 'degraded': 0, 'canaries': 0, 'canary_failed': 0}
+=== forged_nc ===
+forged_nc tiers: VERIFIED-SOFT VERIFIED-SOFT VERIFIED-SOFT
+counters: {'requests': 3, 'verified_soft': 3, 'rejected': 0, 'degraded': 0, 'canaries': 0, 'canary_failed': 0}
+=== forged_c ===
+forged_c tiers: VERIFIED-SOFT VERIFIED-SOFT VERIFIED-SOFT VERIFIED-SOFT VERIFIED-SOFT VERIFIED-SOFT VERIFIED-SOFT VERIFIED-SOFT
+counters: {'requests': 8, 'verified_soft': 8, 'rejected': 0, 'degraded': 0, 'canaries': 6, 'canary_failed': 0}
+=== load ===
+Traceback (most recent call last):
+  File "<stdin>", line 9, in <module>
+  File "/usr/lib/python3.12/concurrent/futures/_base.py", line 619, in result_iterator
+    yield _result_or_cancel(fs.pop())
+          ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/lib/python3.12/concurrent/futures/_base.py", line 317, in _result_or_cancel
+    return fut.result(timeout)
+           ^^^^^^^^^^^^^^^^^^^
+  File "/usr/lib/python3.12/concurrent/futures/_base.py", line 456, in result
+    return self.__get_result()
+           ^^^^^^^^^^^^^^^^^^^
+  File "/usr/lib/python3.12/concurrent/futures/_base.py", line 401, in __get_result
+    raise self._exception
+  File "/usr/lib/python3.12/concurrent/futures/thread.py", line 58, in run
+    result = self.fn(*self.args, **self.kwargs)
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "<stdin>", line 5, in chat
+  File "/usr/lib/python3.12/urllib/request.py", line 215, in urlopen
+    return opener.open(url, data, timeout)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/lib/python3.12/urllib/request.py", line 521, in open
+    response = meth(req, response)
+               ^^^^^^^^^^^^^^^^^^^
+  File "/usr/lib/python3.12/urllib/request.py", line 630, in http_response
+    response = self.parent.error(
+               ^^^^^^^^^^^^^^^^^^
+  File "/usr/lib/python3.12/urllib/request.py", line 559, in error
+    return self._call_chain(*args)
+           ^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/lib/python3.12/urllib/request.py", line 492, in _call_chain
+    result = func(*args)
+             ^^^^^^^^^^^
+  File "/usr/lib/python3.12/urllib/request.py", line 639, in http_error_default
+    raise HTTPError(req.full_url, code, msg, hdrs, fp)
+urllib.error.HTTPError: HTTP Error 500: Internal Server Error
+=== prefix ===
+prefix req1: VERIFIED-SOFT | req2: DEGRADED | no envelope (capture attribution missing)
+ALL_DONE

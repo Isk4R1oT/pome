@@ -1,0 +1,30 @@
+{
+  "model": "Qwen/Qwen3-8B",
+  "prompt": "Explain in a few sentences how Merkle trees commit to ordered data.",
+  "prompt_token_ids": [
+    840,
+    20772,
+    304,
+    264,
+    2421,
+    22870,
+    1246,
+    8755,
+    23089,
+    12408,
+    5266,
+    311,
+    11457,
+    821,
+    13
+  ],
+  "n_generated": 128,
+  "chunk_size": 32,
+  "top_k": 8,
+  "baseline_s": 6.0025,
+  "with_hook_s": 6.0162,
+  "capture_overhead_pct": 0.23,
+  "tokens_per_s_baseline": 21.32,
+  "proof_commit_s": 0.0084,
+  "proof_bytes": 1040
+}

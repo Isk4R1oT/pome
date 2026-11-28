@@ -1,0 +1,52 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "pome"
+version = "0.1.0"
+description = "Proof of Model Execution: verifiable LLM inference protocol (manifest + envelope + activation proofs)"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "Apache-2.0" }
+dependencies = [
+    "cryptography>=42.0",
+    "numpy>=1.26",
+]
+
+[project.optional-dependencies]
+toploc = ["toploc"]
+instrument = ["torch"]
+dev = ["pytest>=8.0", "ruff>=0.6", "mypy>=1.10"]
+
+[project.scripts]
+pome-manifest = "pome.manifest:main"
+pome-verify = "pome.verifier:main"
+
+[project.entry-points."vllm.general_plugins"]
+pome_capture = "pome.instrument.vllm_plugin:register"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/pome"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+# ANN401 (no Any) disabled: torch/engine boundaries are dynamically typed by design
+select = ["E", "F", "I", "UP", "B", "SIM", "ANN"]
+ignore = ["ANN401"]
+
+[tool.mypy]
+python_version = "3.11"
+strict = true
+packages = ["pome"]
+
+[[tool.mypy.overrides]]
+module = ["toploc.*", "torch.*", "vllm.*"]
+ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+module = ["pome.instrument.*"]
+disallow_untyped_defs = false

@@ -1,0 +1,10 @@
+=== posthoc ===
+posthoc tiers: REJECTED REJECTED REJECTED
+counters: {'requests': 3, 'verified_soft': 0, 'rejected': 3, 'degraded': 0, 'canaries': 0, 'canary_failed': 0}
+=== forged_c ===
+forged_c tiers: VERIFIED-SOFT VERIFIED-SOFT VERIFIED-SOFT VERIFIED-SOFT VERIFIED-SOFT VERIFIED-SOFT VERIFIED-SOFT VERIFIED-SOFT
+counters: {'requests': 8, 'verified_soft': 8, 'rejected': 0, 'degraded': 0, 'canaries': 1, 'canary_failed': 0}
+=== load ===
+load tiers: {'VERIFIED-SOFT': 1, 'HTTP_500': 6, 'REJECTED': 9}
+load: 23.2 tok/s, verified 1/16, errors 6
+RERUN_DONE

@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<title>PoME Trust Demo</title>
+<style>
+  :root { --ok:#1a7f37; --bad:#cf222e; --warn:#9a6700; --fg:#1f2328; --mut:#59636e; --bg:#f6f8fa; }
+  * { box-sizing: border-box; }
+  body { font-family: -apple-system, "Segoe UI", sans-serif; margin: 0; color: var(--fg); background: var(--bg); }
+  .wrap { max-width: 880px; margin: 0 auto; padding: 16px; }
+  h1 { font-size: 20px; margin: 8px 0; }
+  .bar { display: flex; gap: 8px; align-items: center; margin-bottom: 12px; flex-wrap: wrap; }
+  select, button, input { padding: 8px 10px; border: 1px solid #d1d9e0; border-radius: 8px; font-size: 14px; background: #fff; }
+  button { cursor: pointer; background: #1f6feb; color: #fff; border-color: #1f6feb; }
+  button:disabled { opacity: .5; cursor: default; }
+  #log { background: #fff; border: 1px solid #d1d9e0; border-radius: 12px; padding: 12px; min-height: 300px; max-height: 60vh; overflow-y: auto; }
+  .msg { margin: 10px 0; padding: 10px 12px; border-radius: 10px; background: var(--bg); }
+  .msg .role { font-size: 12px; color: var(--mut); margin-bottom: 4px; }
+  .badge { display: inline-block; font-size: 12px; font-weight: 600; padding: 2px 8px; border-radius: 999px; margin-left: 8px; vertical-align: middle; }
+  .b-ok { background: #dafbe1; color: var(--ok); }
+  .b-bad { background: #ffebe9; color: var(--bad); }
+  .b-warn { background: #fff8c5; color: var(--warn); }
+  .meta { font-size: 12px; color: var(--mut); margin-top: 6px; }
+  .panel { font-family: ui-monospace, monospace; font-size: 12px; background:#0d1117; color:#7ee787; border-radius: 10px; padding: 10px; margin-top: 14px; max-height: 160px; overflow-y: auto; white-space: pre-wrap; }
+  .state { font-size: 12px; color: var(--mut); }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>PoME Trust Demo <span class="state" id="state">connecting…</span></h1>
+  <div class="bar">
+    <label>Model: <select id="model"><option value="">(server default)</option></select></label>
+    <input id="prompt" placeholder="Ask something…" style="flex:1; min-width:200px">
+    <button id="send" onclick="send()">Send</button>
+    <button onclick="loadState()">Refresh trust state</button>
+  </div>
+  <div id="log"></div>
+  <div class="panel" id="panel">trust log empty</div>
+</div>
+<script>
+const $ = id => document.getElementById(id);
+function esc(s){ return s.replace(/[&<>]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;'}[c])); }
+function badge(v){
+  if (!v) return '';
+  const cls = v.tier.includes('VERIFIED') ? 'b-ok' : (v.tier === 'REJECTED' ? 'b-bad' : 'b-warn');
+  return `<span class="badge ${cls}" title="${esc(v.reason||'')}">${esc(v.tier)}</span>`;
+}
+async function send(){
+  const prompt = $('prompt').value.trim(); if (!prompt) return;
+  $('send').disabled = true;
+  $('log').insertAdjacentHTML('beforeend',
+    `<div class="msg"><div class="role">you</div>${esc(prompt)}</div>`);
+  $('prompt').value = '';
+  try {
+    const r = await fetch('/v1/chat/completions', {method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({model: $('model').value || undefined, messages:[{role:'user', content:prompt}], max_tokens:64})});
+    const j = await r.json();
+    const v = j.pome_verification || {};
+    const text = j.choices?.[0]?.message?.content ?? JSON.stringify(j);
+    $('log').insertAdjacentHTML('beforeend', `<div class="msg"><div class="role">model ${badge(v)}</div>${esc(text)}
+      <div class="meta">claimed: ${esc(v.claimed_model||'?')} · served: ${esc(v.served_model||'?')} ·
+      ${v.coverage||''} · ${v.latency_ms||'?'} ms · ${esc(v.reason||'')}</div></div>`);
+  } catch(e) {
+    $('log').insertAdjacentHTML('beforeend', `<div class="msg"><div class="role">error</div>${esc(String(e))}</div>`);
+  }
+  $('send').disabled = false; $('log').scrollTop = 1e9;
+  loadState();
+}
+async function loadState(){
+  try {
+    const s = await (await fetch('/trust/state')).json();
+    $('state').textContent = `requests ${s.counters.requests} · VERIFIED-SOFT ${s.counters.verified_soft} · REJECTED ${s.counters.rejected} · canaries ${s.counters.canaries}/${s.counters.canary_failed} failed`;
+    $('panel').textContent = s.entries.slice(-12).map(e =>
+      `${e.tier.padEnd(14)} ${e.canary?'CANARY':'       '} claimed=${(e.claim||{}).claimed_model} served=${(e.claim||{}).served_model} ${e.coverage} ${e.latency_ms}ms :: ${e.reason}`).join('\n') || 'trust log empty';
+  } catch(e) { $('state').textContent = 'proxy unreachable'; }
+}
+loadState(); setInterval(loadState, 5000);
+</script>
+</body>
+</html>
