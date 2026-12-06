@@ -2,15 +2,18 @@
 
 A manifest binds model_id + revision to digests of every artifact that defines
 model behavior: weight shards, tokenizer, config, generation config, and the
-quantization profile. The manifest itself is signed (Ed25519, JWS compact).
+quantization / proof profile. The manifest itself is signed (Ed25519, JWS compact).
 
-The weights Merkle root lets a verifier check a subset of shards via Merkle
-paths without hashing the full checkpoint.
+The weights Merkle root uses RFC-6962-style domain separation (0x00 leaves,
+0x01 internal nodes) without odd-leaf duplication, preventing second-preimage
+and trailing-duplicate malleability attacks.
 """
 
 from __future__ import annotations
 
 import base64
+import binascii
+import hashlib
 import json
 from dataclasses import dataclass
 from enum import StrEnum
@@ -26,6 +29,8 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import (
 from pome.canonical import canonical_json_bytes, digest_json, sha256_hex
 
 MANIFEST_VERSION = "0.1"
+_MERKLE_LEAF_PREFIX = b"\x00"
+_MERKLE_NODE_PREFIX = b"\x01"
 
 
 class PublisherKind(StrEnum):
@@ -50,8 +55,8 @@ class QuantizationSpec:
 class ProofProfile:
     """Tolerance and proof-system parameters, signed as part of the manifest.
 
-    Thresholds are manifest data, never code constants (competitor research,
-    pattern 8): the verifier rejects envelopes proven under a different profile.
+    Thresholds are manifest data, never code constants: the verifier rejects
+    envelopes proven under a different profile and fails closed on unknown systems.
     """
 
     system: str
@@ -59,15 +64,38 @@ class ProofProfile:
     chunk_size: int
     top_k: int
     max_mismatch_ratio: float
+    exp_threshold: int | None = None
+    mean_threshold: float | None = None
+    median_threshold: float | None = None
 
     @classmethod
     def default(cls) -> ProofProfile:
         return cls(
             system="pome-naive",
-            system_version="0.1",
+            system_version="0.2",
             chunk_size=32,
             top_k=8,
             max_mismatch_ratio=0.15,
+        )
+
+    @classmethod
+    def toploc(
+        cls,
+        chunk_size: int = 32,
+        top_k: int = 128,
+        exp_threshold: int = 38,
+        mean_threshold: float = 10.0,
+        median_threshold: float = 8.0,
+    ) -> ProofProfile:
+        return cls(
+            system="toploc",
+            system_version="0.2",
+            chunk_size=chunk_size,
+            top_k=top_k,
+            max_mismatch_ratio=0.0,
+            exp_threshold=exp_threshold,
+            mean_threshold=mean_threshold,
+            median_threshold=median_threshold,
         )
 
     @classmethod
@@ -78,16 +106,34 @@ class ProofProfile:
             chunk_size=int(data["chunk_size"]),
             top_k=int(data["top_k"]),
             max_mismatch_ratio=float(data["max_mismatch_ratio"]),
+            exp_threshold=(
+                int(data["exp_threshold"]) if data.get("exp_threshold") is not None else None
+            ),
+            mean_threshold=(
+                float(data["mean_threshold"]) if data.get("mean_threshold") is not None else None
+            ),
+            median_threshold=(
+                float(data["median_threshold"])
+                if data.get("median_threshold") is not None
+                else None
+            ),
         )
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "system": self.system,
             "system_version": self.system_version,
             "chunk_size": self.chunk_size,
             "top_k": self.top_k,
             "max_mismatch_ratio": self.max_mismatch_ratio,
         }
+        if self.exp_threshold is not None:
+            out["exp_threshold"] = self.exp_threshold
+        if self.mean_threshold is not None:
+            out["mean_threshold"] = self.mean_threshold
+        if self.median_threshold is not None:
+            out["median_threshold"] = self.median_threshold
+        return out
 
 
 @dataclass(frozen=True)
@@ -98,7 +144,10 @@ class WeightFile:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> WeightFile:
-        return cls(name=str(data["name"]), size=int(data["size"]), sha256=str(data["sha256"]))
+        size = int(data["size"])
+        if size < 0:
+            raise ValueError(f"negative weight file size: {size}")
+        return cls(name=str(data["name"]), size=size, sha256=str(data["sha256"]))
 
     def to_dict(self) -> dict[str, Any]:
         return {"name": self.name, "size": self.size, "sha256": self.sha256}
@@ -130,6 +179,7 @@ class ModelManifest:
         publisher_kind: PublisherKind,
         public_key: Ed25519PublicKey,
         proof_profile: ProofProfile | None = None,
+        quantization: QuantizationSpec | None = None,
         tokenizer_file: str = "tokenizer.json",
         config_file: str = "config.json",
         generation_config_file: str = "generation_config.json",
@@ -143,7 +193,7 @@ class ModelManifest:
             tokenizer_digest=_file_digest(model_dir / tokenizer_file),
             config_digest=_file_digest(model_dir / config_file),
             generation_config_digest=_file_digest(model_dir / generation_config_file),
-            quantization=QuantizationSpec(format="none", bits=16),
+            quantization=quantization or QuantizationSpec(format="none", bits=16),
             proof_profile=proof_profile or ProofProfile.default(),
             publisher_kind=publisher_kind,
             publisher_key_id=_key_thumbprint(public_key),
@@ -183,15 +233,28 @@ class ModelManifest:
 
     @classmethod
     def from_jws(cls, jws: str) -> ModelManifest:
-        header_b64, payload_b64, sig_b64 = jws.split(".")
+        parts = jws.split(".")
+        if len(parts) != 3:
+            raise ValueError("invalid JWS format: expected 3 dot-separated segments")
+        header_b64, payload_b64, sig_b64 = parts
         if header_b64 != _JWS_HEADER_B64:
             raise ValueError(f"unsupported JWS header: {header_b64}")
         data = json.loads(_b64url_decode(payload_b64))
+        version = data.get("pome_manifest_version")
+        if version != MANIFEST_VERSION:
+            raise ValueError(f"unsupported manifest version: {version}")
+        weight_files = tuple(WeightFile.from_dict(f) for f in data["weights_files"])
+        if not weight_files:
+            raise ValueError("manifest must contain at least one weight file")
+        declared_root = str(data["weights_merkle_root"])
+        computed_root = merkle_root(list(weight_files))
+        if declared_root != computed_root:
+            raise ValueError("weights_merkle_root does not match weights_files")
         return cls(
             model_id=str(data["model_id"]),
             model_revision=str(data["model_revision"]),
-            weights_merkle_root=str(data["weights_merkle_root"]),
-            weights_files=tuple(WeightFile.from_dict(f) for f in data["weights_files"]),
+            weights_merkle_root=declared_root,
+            weights_files=weight_files,
             tokenizer_digest=str(data["tokenizer_digest"]),
             config_digest=str(data["config_digest"]),
             generation_config_digest=str(data["generation_config_digest"]),
@@ -206,26 +269,44 @@ class ModelManifest:
     def verify_signature(self, public_key: Ed25519PublicKey) -> bool:
         if self.signature is None:
             return False
+        if self.publisher_key_id != _key_thumbprint(public_key):
+            return False
         payload = _b64url(canonical_json_bytes(self.unsigned_dict()))
         signing_input = f"{_JWS_HEADER_B64}.{payload}".encode("ascii")
         try:
-            public_key.verify(_b64url_decode(self.signature), signing_input)
-        except InvalidSignature:
+            sig_bytes = _b64url_decode(self.signature)
+            public_key.verify(sig_bytes, signing_input)
+        except (InvalidSignature, ValueError, binascii.Error):
             return False
         return True
 
     # ---------------------------------------------------------------- verify
-    def verify_files(self, model_dir: Path) -> list[str]:
+    def verify_files(
+        self,
+        model_dir: Path,
+        tokenizer_file: str = "tokenizer.json",
+        config_file: str = "config.json",
+        generation_config_file: str = "generation_config.json",
+    ) -> list[str]:
         """Return list of mismatched artifacts (empty list = all match)."""
         mismatched: list[str] = []
+        if (
+            not self.weights_files
+            or merkle_root(list(self.weights_files)) != self.weights_merkle_root
+        ):
+            mismatched.append("weights_merkle_root")
         for wf in self.weights_files:
             path = model_dir / wf.name
-            if not path.is_file() or _file_digest(path) != wf.sha256:
+            if (
+                not path.is_file()
+                or path.stat().st_size != wf.size
+                or _file_digest(path) != wf.sha256
+            ):
                 mismatched.append(wf.name)
         for digest, name in (
-            (self.tokenizer_digest, "tokenizer.json"),
-            (self.config_digest, "config.json"),
-            (self.generation_config_digest, "generation_config.json"),
+            (self.tokenizer_digest, tokenizer_file),
+            (self.config_digest, config_file),
+            (self.generation_config_digest, generation_config_file),
         ):
             path = model_dir / name
             if not path.is_file() or _file_digest(path) != digest:
@@ -235,19 +316,31 @@ class ModelManifest:
 
 # ---------------------------------------------------------------------- merkle
 def merkle_root(files: list[WeightFile]) -> str:
-    leaves = [
-        sha256_hex(f"{f.name}:{f.sha256}".encode()) for f in sorted(files, key=lambda f: f.name)
-    ]
-    if not leaves:
+    """Domain-separated Merkle root (0x00 leaves, 0x01 internal nodes).
+
+    Unpaired odd nodes are promoted directly rather than duplicated, preventing
+    trailing-duplicate second-preimage malleability (CVE-2012-2459).
+    """
+    if not files:
         raise ValueError("no weight files")
+    leaves = [
+        sha256_hex(_MERKLE_LEAF_PREFIX + canonical_json_bytes(f.to_dict()))
+        for f in sorted(files, key=lambda f: f.name)
+    ]
     level = leaves
     while len(level) > 1:
-        if len(level) % 2 == 1:
-            level.append(level[-1])
-        level = [
-            sha256_hex(bytes.fromhex(a) + bytes.fromhex(b))
-            for a, b in zip(level[0::2], level[1::2], strict=True)
-        ]
+        next_level: list[str] = []
+        for i in range(0, len(level), 2):
+            if i + 1 < len(level):
+                combined = (
+                    _MERKLE_NODE_PREFIX
+                    + bytes.fromhex(level[i])
+                    + bytes.fromhex(level[i + 1])
+                )
+                next_level.append(sha256_hex(combined))
+            else:
+                next_level.append(level[i])
+        level = next_level
     return level[0]
 
 
@@ -271,7 +364,9 @@ def _hash_weight_shards(model_dir: Path) -> list[WeightFile]:
 
 
 def _file_digest(path: Path) -> str:
-    return sha256_hex(path.read_bytes())
+    """Stream-hash a file without loading multi-GB weight shards into RAM."""
+    with path.open("rb") as fh:
+        return hashlib.file_digest(fh, "sha256").hexdigest()
 
 
 def _key_thumbprint(public_key: Ed25519PublicKey) -> str:

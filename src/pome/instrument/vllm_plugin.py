@@ -1,29 +1,29 @@
-"""vLLM general plugin: PoME capture, loaded in ALL vLLM processes.
+"""vLLM general plugin: PoME activation capture for vLLM V1 (MRV2 and MRV1).
 
-Capture design (v0.4, CUDA-graph safe, no engine config changes):
+Opt-in design: set `POME_ENABLE=1` (automatically set by `pome.instrument.vllm_server`)
+so installing the package never silently patches unrelated vLLM processes.
 
-- The norm output rows selected by the engine's own `logits_indices` are
-  gathered INSIDE the (possibly captured) forward into persistent device
-  buffers: `out_buf[:M] = y_flat[idx_buf[:M]]`. Graph capture records tensor
-  ADDRESSES, so the gather replays with whatever indices the buffer holds.
-- Per step, in eager wrappers: `prepare_inputs` snapshot copies the step's
-  `logits_indices` into `idx_buf`; `execute_model` post-hook copies the
-  gathered rows to CPU and ingests them with the engine's attribution
-  (expanded_idx_mapping under speculative decoding, req-order otherwise).
-- Works identically under enforce_eager and FULL/piecewise CUDA graphs, so
-  the verified lane needs NO engine configuration changes.
-
-Rows are keyed by absolute position; under speculative decoding a position
-may be computed more than once (rejected draft tail recomputed by the next
-verify pass) — the LAST occurrence carries the context that produced the
-actual transcript.
+Capture design (v0.5, CUDA-graph safe, continuous-batching & chunked-prefill safe):
+- Final RMSNorm rows selected by `logits_indices` are gathered inside the
+  (possibly CUDA-graph-captured) forward into persistent device buffers matching
+  the model's native dtype (`bf16`/`fp16`).
+- `logits_indices` are copied device-to-device (or via a double-buffered pinned
+  H2D ring if on host) — zero per-step `.cpu()` stalls.
+- Asynchronous D2H copies use a 2-slot pinned ring in native dtype with
+  `cuda.Event` pipelining; `_STEP` is cleared on drain and per-slot `has_pos`
+  prevents stale position reads.
+- Intermediate chunked-prefill rows (`pos < prompt_len - 1`) are filtered out
+  in `CaptureStore`, keeping generation-step attribution aligned.
+- Guards `tp_rank == 0`, `is_last_pp_rank`, and `not is_draft_worker` prevent
+  multi-GPU corruption and speculative-draft buffer clobbering.
 """
 
 from __future__ import annotations
 
-import atexit
-import itertools
+import importlib
+import logging
 import os
+import threading
 from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -31,12 +31,45 @@ from typing import Any
 
 import numpy as np
 
-_CAPTURE_DIR = Path(os.environ.get("POME_CAPTURE_DIR", "/tmp/pome_capture"))
+from pome.instrument._capture_store import CaptureStore, CaptureStream, prompt_hash
+
+_LOG = logging.getLogger("pome.vllm_plugin")
+
+_STORE = CaptureStore(
+    capture_dir=Path(os.environ.get("POME_CAPTURE_DIR", "/tmp/pome_capture")),
+    flush_every=int(os.environ.get("POME_FLUSH_EVERY", "32")),
+)
+
+# Compatibility aliases for tests and diagnostics
+_CAPTURE_DIR = _STORE.capture_dir
+_STREAMS = _STORE._streams
+_PROMPTS = _STORE._prompts
+_Stream = CaptureStream
+_prompt_hash = prompt_hash
+
 _REGISTERED = False
 _PATCHED = False
 _DEBUG = os.environ.get("POME_DEBUG", "") == "1"
 _PROFILE = os.environ.get("POME_PROFILE") == "1"
-_PROF: dict[str, float] = {"snapshot": 0.0, "drain": 0.0, "collect": 0.0, "ingest": 0.0, "steps": 0}
+_PROF: dict[str, float] = {
+    "snapshot": 0.0,
+    "drain": 0.0,
+    "collect": 0.0,
+    "ingest": 0.0,
+    "steps": 0.0,
+}
+
+_DEFAULT_ARCHITECTURES: list[tuple[str, str]] = [
+    ("vllm.model_executor.models.qwen3", "Qwen3ForCausalLM"),
+    ("vllm.model_executor.models.qwen2", "Qwen2ForCausalLM"),
+    ("vllm.model_executor.models.llama", "LlamaForCausalLM"),
+    ("vllm.model_executor.models.mistral", "MistralForCausalLM"),
+    ("vllm.model_executor.models.gemma2", "Gemma2ForCausalLM"),
+    ("vllm.model_executor.models.gemma3", "Gemma3ForCausalLM"),
+    ("vllm.model_executor.models.deepseek_v2", "DeepseekV2ForCausalLM"),
+    ("vllm.model_executor.models.deepseek_v3", "DeepseekV3ForCausalLM"),
+    ("vllm.model_executor.models.phi3", "Phi3ForCausalLM"),
+]
 
 
 def _prof_add(key: str, dt: float) -> None:
@@ -44,9 +77,9 @@ def _prof_add(key: str, dt: float) -> None:
 
 
 def _prof_tick() -> None:
-    _PROF["steps"] += 1
-    if _PROF["steps"] % 500 == 0:
-        n = _PROF["steps"]
+    _PROF["steps"] += 1.0
+    n = int(_PROF["steps"])
+    if n % 500 == 0:
         parts = " ".join(f"{k}={v / n * 1e6:.0f}us" for k, v in _PROF.items() if k != "steps")
         print(f"[pome-prof] steps={n} per-step: {parts}", flush=True)
 
@@ -65,160 +98,88 @@ class _Step:
     req_ids: list[str] = field(default_factory=list)
     slot_to_req: dict[int, str] = field(default_factory=dict)
     n_logits: int = 0
-    row_slot: np.ndarray | None = None  # logits row -> persistent slot
-    row_pos: np.ndarray | None = None  # logits row -> absolute position
+    row_slot: np.ndarray | None = None
+    row_pos: np.ndarray | None = None
     spec: bool = False
+    li_gpu: Any = None
+    positions_gpu: Any = None
+    active: bool = False
 
 
 _STEP = _Step()
-_PROMPTS: dict[str, list[int]] = {}
 
 
-@dataclass
-class _Stream:
-    req_id: str = ""
-    prompt_hash: str | None = None
-    rows_by_pos: dict[int, np.ndarray] = field(default_factory=dict)
-    order: int = 0
-    adds: int = 0
-    flushed_adds: int = 0
-
-    def add(self, row: np.ndarray, pos: int | None) -> None:
-        if pos is None:
-            pos = -(10**9) - self.order
-            self.order += 1
-        self.rows_by_pos[pos] = row
-        self.adds += 1
-
-    def sorted_rows(self) -> list[np.ndarray]:
-        return [self.rows_by_pos[k] for k in sorted(self.rows_by_pos)]
-
-    def flush(self) -> None:
-        if self.prompt_hash is None or not self.rows_by_pos:
-            return
-        self.flushed_adds = self.adds
-
-        _CAPTURE_DIR.mkdir(parents=True, exist_ok=True)
-        # unique tmp name: async flushes may race on the same stream
-        n = next(_TMP_COUNTER)
-        tmp = _CAPTURE_DIR / f".{self.prompt_hash}.{n}.tmp.npy"
-        np.save(tmp, np.stack(self.sorted_rows()))
-        tmp.replace(_CAPTURE_DIR / f"{self.prompt_hash}.npy")
-        if self.req_id:
-            # request-unique name: concurrent identical prompts must not
-            # overwrite each other's captures (the provider prefers this file)
-            safe = "".join(c if c.isalnum() or c in "-_" else "_" for c in self.req_id)
-            with suppress(Exception):
-                target = _CAPTURE_DIR / f"{safe}.npy"
-                target.unlink(missing_ok=True)
-                os.link(_CAPTURE_DIR / f"{self.prompt_hash}.npy", target)
-
-
-_STREAMS: dict[str, _Stream] = {}
-_FLUSH_EXEC: Any = None
-_TMP_COUNTER = itertools.count()
-
-
-def _flush_async(stream: _Stream) -> None:
-    global _FLUSH_EXEC  # noqa: PLW0603
-    if _FLUSH_EXEC is None:
-        import concurrent.futures as cf
-
-        _FLUSH_EXEC = cf.ThreadPoolExecutor(max_workers=1)
-    _FLUSH_EXEC.submit(stream.flush)
-
-
-def _sweeper_loop() -> None:
-    """Flushes stream tails and collects staged D2H reads. Per-add flushes
-    are throttled (every 4th row), so the last rows of a finished request —
-    whose engine went idle and will never run another step — are persisted
-    here within ~0.5s."""
-    import time
-
-    while True:
-        time.sleep(0.5)
-        with suppress(Exception):
-            _collect_staged(block=False)
-        for stream in list(_STREAMS.values()):
-            if stream.prompt_hash is not None and stream.adds != stream.flushed_adds:
-                _flush_async(stream)
-
-
-import threading  # noqa: E402
-
-threading.Thread(target=_sweeper_loop, daemon=True).start()
-
-
-def _flush_all() -> None:
-    with suppress(Exception):
-        _collect_staged(block=True)
-    for stream in _STREAMS.values():
-        stream.flush()
-
-
-atexit.register(_flush_all)
-
-
-def _prompt_hash(token_ids: list[int]) -> str:
-    import hashlib
-
-    blob = b"".join(t.to_bytes(4, "big") for t in token_ids)
-    return hashlib.sha256(blob).hexdigest()[:24]
+def _reset_step() -> None:
+    _STEP.req_ids = []
+    _STEP.slot_to_req = {}
+    _STEP.n_logits = 0
+    _STEP.row_slot = None
+    _STEP.row_pos = None
+    _STEP.spec = False
+    _STEP.li_gpu = None
+    _STEP.positions_gpu = None
+    _STEP.active = False
 
 
 def _ingest_rows(rows: np.ndarray, step: _Step) -> None:
     if step.row_slot is None:
         return
-    positions = step.row_pos.tolist() if step.row_pos is not None else [None] * len(step.row_slot)
+    positions = (
+        step.row_pos.tolist() if step.row_pos is not None else [None] * len(step.row_slot)
+    )
     for i in range(min(len(step.row_slot), len(rows))):
         req_id = step.slot_to_req.get(int(step.row_slot[i]))
         if req_id is None:
             continue
-        stream = _STREAMS.setdefault(req_id, _Stream(req_id=req_id))
-        if stream.prompt_hash is None:
-            pids = _PROMPTS.get(req_id)
-            if pids is not None:
-                stream.prompt_hash = _prompt_hash(pids)
-        stream.add(rows[i], positions[i] if i < len(positions) else None)
-        if stream.prompt_hash is not None and stream.adds % 4 == 0:
-            _flush_async(stream)
+        raw_pos = positions[i] if i < len(positions) else None
+        pos = int(raw_pos) if raw_pos is not None else None
+        _STORE.ingest_row(req_id, rows[i], pos)
 
 
 class _Buffers:
-    """Persistent device buffers shared with the captured graph."""
+    """Persistent device & pinned-host buffers shared with captured CUDA graphs."""
 
     idx: Any = None  # int64 [max_rows] (device)
-    out: Any = None  # float32 [max_rows, H] (device)
-    idx_host: Any = None  # pinned int64 [max_rows]
+    out: Any = None  # model dtype [max_rows, H] (device)
+    idx_host_ring: list[Any] = []  # 2 x pinned int64 [max_rows] (double-buffered H2D)
+    idx_events: list[Any] = []  # 2 x cuda.Event for safe idx_host_ring reuse
+    idx_next: int = 0
     max_rows: int = 0
-    # pipelined D2H: a ring of pinned slots + events. Step N's copies are
-    # enqueued async (stream-ordered before step N+1's gather, so no race)
-    # and READ at step N+1 — no torch.cuda.synchronize on the hot path.
-    rows_ring: list = []  # 2 x pinned [max_rows, H]
-    pos_ring: list = []  # 2 x pinned [max_rows]
-    events: list = []  # 2 x cuda.Event
+    hidden: int = 0
+    device_index: int = 0
+    rows_ring: list[Any] = []  # 2 x pinned native-dtype [max_rows, H]
+    pos_ring: list[Any] = []  # 2 x pinned int64 [max_rows]
+    events: list[Any] = []  # 2 x cuda.Event
 
 
 _BUFFERS = _Buffers()
 
 
-def _ensure_buffers(max_rows: int, hidden: int) -> None:
-    if _BUFFERS.idx is not None:
-        return
+def _ensure_buffers(max_rows: int, hidden: int, dtype: Any = None, device: Any = None) -> bool:
     import torch
 
+    if _BUFFERS.idx is not None:
+        return int(_BUFFERS.hidden) == int(hidden)
+
+    dev = device if device is not None else torch.device("cuda")
+    dt = dtype if dtype is not None else torch.bfloat16
     _BUFFERS.max_rows = max_rows
-    _BUFFERS.idx = torch.zeros(max_rows, dtype=torch.int64, device="cuda")
-    _BUFFERS.out = torch.zeros(max_rows, hidden, dtype=torch.float32, device="cuda")
-    _BUFFERS.idx_host = torch.zeros(max_rows, dtype=torch.int64, device="cpu", pin_memory=True)
-    for _ in range(2):
-        _BUFFERS.rows_ring.append(
-            torch.zeros(max_rows, hidden, dtype=torch.float32, device="cpu", pin_memory=True)
-        )
-        _BUFFERS.pos_ring.append(
-            torch.zeros(max_rows, dtype=torch.int64, device="cpu", pin_memory=True)
-        )
-        _BUFFERS.events.append(torch.cuda.Event())
+    _BUFFERS.hidden = hidden
+    _BUFFERS.device_index = dev.index if getattr(dev, "index", None) is not None else 0
+    _BUFFERS.idx = torch.zeros(max_rows, dtype=torch.int64, device=dev)
+    _BUFFERS.out = torch.zeros(max_rows, hidden, dtype=dt, device=dev)
+    _BUFFERS.idx_host_ring = [
+        torch.zeros(max_rows, dtype=torch.int64, device="cpu", pin_memory=True) for _ in range(2)
+    ]
+    _BUFFERS.idx_events = [torch.cuda.Event() for _ in range(2)]
+    _BUFFERS.rows_ring = [
+        torch.zeros(max_rows, hidden, dtype=dt, device="cpu", pin_memory=True) for _ in range(2)
+    ]
+    _BUFFERS.pos_ring = [
+        torch.zeros(max_rows, dtype=torch.int64, device="cpu", pin_memory=True) for _ in range(2)
+    ]
+    _BUFFERS.events = [torch.cuda.Event() for _ in range(2)]
+    return True
 
 
 @dataclass
@@ -229,6 +190,7 @@ class _Staged:
     event: Any
     n: int
     step: _Step
+    has_pos: bool
 
 
 _STAGED: list[_Staged] = []
@@ -236,98 +198,176 @@ _STAGE_LOCK = threading.Lock()
 _RING_NEXT = 0
 
 
+def _is_primary_capture_rank(runner: Any) -> bool:
+    if getattr(runner, "is_draft_worker", False):
+        return False
+    # Only capture on TP rank 0 and the last PP stage to avoid multi-GPU file corruption
+    with suppress(Exception):
+        from vllm.distributed import (
+            get_pp_group,
+            get_tensor_model_parallel_rank,
+        )
+
+        if int(get_tensor_model_parallel_rank()) != 0:
+            return False
+        if not bool(get_pp_group().is_last_rank):
+            return False
+    return True
+
+
 def _patch_scheduler() -> None:
-    Scheduler = None
+    scheduler_cls = None
     for path in ("vllm.v1.core.sched.scheduler", "vllm.v1.core.scheduler"):
         try:
-            module = __import__(path, fromlist=["Scheduler"])
-            Scheduler = getattr(module, "Scheduler", None)
+            module = importlib.import_module(path)
+            scheduler_cls = getattr(module, "Scheduler", None)
         except ImportError:
             continue
-        if Scheduler is not None:
+        if scheduler_cls is not None:
             break
-    if Scheduler is None:
-        return
-    original = Scheduler.add_request
-    if getattr(original, "_pome_patched", False):
+    if scheduler_cls is None:
         return
 
-    def wrapped(self: Any, request: Any, *args: Any, **kwargs: Any) -> Any:
-        with suppress(Exception):
-            _PROMPTS[str(request.request_id)] = list(request.prompt_token_ids)
-        return original(self, request, *args, **kwargs)
+    original_add = getattr(scheduler_cls, "add_request", None)
+    if original_add is not None and not getattr(original_add, "_pome_patched", False):
 
-    wrapped._pome_patched = True  # type: ignore[attr-defined]
-    Scheduler.add_request = wrapped
+        def wrapped_add(self: Any, request: Any, *args: Any, **kwargs: Any) -> Any:
+            with suppress(Exception):
+                _STORE.record_prompt(str(request.request_id), list(request.prompt_token_ids))
+            return original_add(self, request, *args, **kwargs)
+
+        wrapped_add._pome_patched = True  # type: ignore[attr-defined]
+        scheduler_cls.add_request = wrapped_add
+
+    for finish_attr in ("finish_requests", "abort_requests"):
+        orig_fin = getattr(scheduler_cls, finish_attr, None)
+        if orig_fin is not None and not getattr(orig_fin, "_pome_patched", False):
+
+            def _make_finish(fn: Any) -> Any:
+                def wrapped_finish(self: Any, request_ids: Any, *args: Any, **kwargs: Any) -> Any:
+                    with suppress(Exception):
+                        ids = [request_ids] if isinstance(request_ids, str) else list(request_ids)
+                        for rid in ids:
+                            _STORE.mark_finished(str(rid))
+                    return fn(self, request_ids, *args, **kwargs)
+
+                wrapped_finish._pome_patched = True  # type: ignore[attr-defined]
+                return wrapped_finish
+
+            setattr(scheduler_cls, finish_attr, _make_finish(orig_fin))
 
 
-def _snapshot(runner: Any, input_batch: Any) -> None:
-    def _np(x: Any) -> np.ndarray:
-        if hasattr(x, "cpu"):
-            x = x.cpu()
-        if hasattr(x, "numpy"):
-            x = x.numpy()
-        return np.asarray(x)
-
-    req_ids = list(input_batch.req_ids)
-    idx_mapping = _np(input_batch.idx_mapping_np).reshape(-1)
-    slot_to_req = {int(slot): req_ids[i] for i, slot in enumerate(idx_mapping.tolist())}
-    # shape only — never materialize this tensor on the host (it lives on GPU)
-    n_logits = int(input_batch.logits_indices.shape[0])
-
+def _resolve_row_slots(
+    runner: Any,
+    input_batch: Any,
+    idx_mapping: np.ndarray,
+    n_logits: int,
+) -> tuple[np.ndarray, bool]:
+    """Map each logits row to its persistent request slot without forcing host syncs
+    on the non-spec path."""
     spec = getattr(input_batch, "num_draft_tokens_per_req", None) is not None
     if spec:
+        cu_np = getattr(input_batch, "cu_num_logits_np", None)
+        if cu_np is not None:
+            counts = np.diff(np.asarray(cu_np, dtype=np.int64))
+            if int(counts.sum()) == n_logits and len(counts) == len(idx_mapping):
+                return np.repeat(idx_mapping, counts), True
+        # Fallback to GPU expand_idx_mapping only if host cumulative counts are unavailable
         import torch
         from vllm.v1.worker.gpu.input_batch import expand_idx_mapping
 
-        idx_mapping_t = torch.as_tensor(np.asarray(input_batch.idx_mapping_np), device="cuda")
+        idx_mapping_t = torch.as_tensor(idx_mapping, device=_BUFFERS.idx.device)
         decode_query_len = int(getattr(runner, "decode_query_len", 1))
         expanded, _local = expand_idx_mapping(
             idx_mapping_t, n_logits, input_batch.cu_num_logits, decode_query_len
         )
-        row_slot = _np(expanded).reshape(-1)
-    else:
-        row_slot = idx_mapping
+        return np.asarray(expanded.cpu().numpy()).reshape(-1), True
 
-    # push this step's row indices into the shared buffer. logits_indices is
-    # a device tensor: copy it device-to-device and NEVER round-trip through
-    # the host — a .cpu() here syncs the engine thread on the in-flight
-    # forward and stalls the pipeline (measured ~13ms/step at c=8 on 8B).
-    if _BUFFERS.idx is not None and n_logits > 0:
+    # Non-spec: check if host cu_num_logits_np / num_scheduled_tokens exists
+    if len(idx_mapping) == n_logits:
+        return idx_mapping, False
+    cu_np = getattr(input_batch, "cu_num_logits_np", None)
+    if cu_np is not None:
+        counts = np.diff(np.asarray(cu_np, dtype=np.int64))
+        if int(counts.sum()) == n_logits and len(counts) == len(idx_mapping):
+            return np.repeat(idx_mapping, counts), False
+    return idx_mapping[:n_logits], False
+
+
+def _snapshot(runner: Any, input_batch: Any) -> None:
+    _reset_step()
+    if not _is_primary_capture_rank(runner):
+        return
+
+    req_ids = [str(r) for r in getattr(input_batch, "req_ids", [])]
+    if not req_ids:
+        return
+
+    raw_mapping = getattr(input_batch, "idx_mapping_np", None)
+    if raw_mapping is None:
+        # Legacy V1 MRV1 fallback: dense slot indexing 0..len(req_ids)-1
+        idx_mapping = np.arange(len(req_ids), dtype=np.int64)
+    else:
+        idx_mapping = np.asarray(raw_mapping, dtype=np.int64).reshape(-1)
+
+    slot_to_req = {
+        int(slot): req_ids[i] for i, slot in enumerate(idx_mapping.tolist()) if i < len(req_ids)
+    }
+
+    li = getattr(input_batch, "logits_indices", None)
+    if li is None:
+        return
+    n_logits = int(li.shape[0])
+    if n_logits <= 0:
+        return
+
+    row_slot, spec = _resolve_row_slots(runner, input_batch, idx_mapping, n_logits)
+
+    if _BUFFERS.idx is not None:
         import torch
 
         n = min(n_logits, _BUFFERS.max_rows)
-        li = input_batch.logits_indices
+        if n_logits > _BUFFERS.max_rows:
+            _LOG.warning(
+                "PoME capture buffer truncated: n_logits=%d > max_rows=%d",
+                n_logits,
+                _BUFFERS.max_rows,
+            )
         if isinstance(li, torch.Tensor) and li.is_cuda:
             _BUFFERS.idx[:n].copy_(li[:n], non_blocking=True)
             if n < _BUFFERS.max_rows:
-                # captured gather replays all max_rows entries; a stale index
-                # could exceed this step's token count, 0 is always in-bounds
                 _BUFFERS.idx[n:].zero_()
         else:
-            n = min(n, len(li))
-            flat_len = int(input_batch.input_ids.shape[0])  # python metadata, no sync
-            host = _BUFFERS.idx_host.numpy()
-            host[:n] = li[:n]
-            if n < _BUFFERS.max_rows:
-                host[n:] = 0
+            # Double-buffered pinned H2D ring: sync only if this slot's previous DMA is in flight
+            slot = _BUFFERS.idx_next
+            _BUFFERS.idx_next = (slot + 1) % len(_BUFFERS.idx_host_ring)
+            _BUFFERS.idx_events[slot].synchronize()
+            host_t = _BUFFERS.idx_host_ring[slot]
+            host = host_t.numpy()
+            n_copy = min(n, len(li))
+            flat_len = int(input_batch.input_ids.shape[0])
+            host[:n_copy] = np.asarray(li[:n_copy], dtype=np.int64)
+            if n_copy < _BUFFERS.max_rows:
+                host[n_copy:] = 0
             np.clip(host, 0, max(flat_len - 1, 0), out=host)
-            _BUFFERS.idx.copy_(_BUFFERS.idx_host, non_blocking=True)
+            _BUFFERS.idx.copy_(host_t, non_blocking=True)
+            _BUFFERS.idx_events[slot].record()
 
     _STEP.req_ids = req_ids
     _STEP.slot_to_req = slot_to_req
     _STEP.n_logits = n_logits
     _STEP.row_slot = row_slot
     _STEP.spec = spec
-    _STEP.li_gpu = input_batch.logits_indices
-    _STEP.positions_gpu = input_batch.positions
+    _STEP.li_gpu = li
+    _STEP.positions_gpu = getattr(input_batch, "positions", None)
+    _STEP.active = True
+
+
+def _tensor_to_f32_numpy(tensor_slice: Any) -> np.ndarray:
+    return np.asarray(tensor_slice.float().numpy(), dtype=np.float32).copy()
 
 
 def _collect_staged(block: bool = False) -> None:
-    """Ingest staged steps whose copies completed. Non-blocking on the hot
-    path (a full engine step has passed, so the event is long done); the
-    sweeper calls this too, so a request's tail lands even when the engine
-    goes idle right after its last step."""
     with _STAGE_LOCK:
         remaining: list[_Staged] = []
         for staged in _STAGED:
@@ -339,8 +379,13 @@ def _collect_staged(block: bool = False) -> None:
             if not done:
                 remaining.append(staged)
                 continue
-            rows = _BUFFERS.rows_ring[staged.slot].numpy()[: staged.n].copy()
-            staged.step.row_pos = _BUFFERS.pos_ring[staged.slot].numpy()[: staged.n].copy()
+            rows = _tensor_to_f32_numpy(_BUFFERS.rows_ring[staged.slot][: staged.n])
+            if staged.has_pos:
+                staged.step.row_pos = (
+                    _BUFFERS.pos_ring[staged.slot][: staged.n].numpy().copy()
+                )
+            else:
+                staged.step.row_pos = None
             _dbg("drain", rows=staged.n, spec=staged.step.spec)
             if _PROFILE:
                 import time
@@ -354,59 +399,100 @@ def _collect_staged(block: bool = False) -> None:
 
 
 def _drain() -> None:
-    """Stage this step's rows/positions for async D2H; ingest the previous
-    step's stage. No device-wide sync on the hot path."""
+    """Stage this step's rows/positions for async D2H; ingest prior step's stage."""
     global _RING_NEXT  # noqa: PLW0603
-    if _PROFILE:
-        import time
+    try:
+        if _PROFILE:
+            import time
 
-        t0 = time.perf_counter()
-        _collect_staged(block=False)
-        _prof_add("collect", time.perf_counter() - t0)
-    else:
-        _collect_staged(block=False)
-    if _BUFFERS.out is None or _STEP.n_logits == 0 or _STEP.row_slot is None:
-        return
-    n = min(_STEP.n_logits, _BUFFERS.max_rows, len(_STEP.row_slot))
-    if n <= 0:
-        return
-    with _STAGE_LOCK:
-        slot = _RING_NEXT
-        _RING_NEXT = (_RING_NEXT + 1) % len(_BUFFERS.rows_ring)
-        # a slot is reused only two steps later; if its previous stage is
-        # somehow still pending, drain it first (blocking is fine — ancient)
-        for staged in [s for s in _STAGED if s.slot == slot]:
-            _STAGED.remove(staged)
-            staged.event.synchronize()
-            rows = _BUFFERS.rows_ring[slot].numpy()[: staged.n].copy()
-            staged.step.row_pos = _BUFFERS.pos_ring[slot].numpy()[: staged.n].copy()
-            _ingest_rows(rows, staged.step)
-        with suppress(Exception):
-            pos_sel = _STEP.positions_gpu[_STEP.li_gpu[: _STEP.n_logits]]
-            _BUFFERS.pos_ring[slot][:n].copy_(pos_sel[:n], non_blocking=True)
-        _BUFFERS.rows_ring[slot][:n].copy_(_BUFFERS.out[:n], non_blocking=True)
-        event = _BUFFERS.events[slot]
-        event.record()
-        meta = _Step(
-            req_ids=_STEP.req_ids,
-            slot_to_req=_STEP.slot_to_req,
-            n_logits=n,
-            row_slot=_STEP.row_slot,
-            spec=_STEP.spec,
-        )
-        _STAGED.append(_Staged(slot=slot, event=event, n=n, step=meta))
+            t0 = time.perf_counter()
+            _collect_staged(block=False)
+            _prof_add("collect", time.perf_counter() - t0)
+        else:
+            _collect_staged(block=False)
+
+        if (
+            not _STEP.active
+            or _BUFFERS.out is None
+            or _STEP.n_logits == 0
+            or _STEP.row_slot is None
+        ):
+            return
+        n = min(_STEP.n_logits, _BUFFERS.max_rows, len(_STEP.row_slot))
+        if n <= 0:
+            return
+
+        with _STAGE_LOCK:
+            slot = _RING_NEXT
+            _RING_NEXT = (_RING_NEXT + 1) % len(_BUFFERS.rows_ring)
+            for staged in [s for s in _STAGED if s.slot == slot]:
+                _STAGED.remove(staged)
+                staged.event.synchronize()
+                rows = _tensor_to_f32_numpy(_BUFFERS.rows_ring[slot][: staged.n])
+                if staged.has_pos:
+                    staged.step.row_pos = (
+                        _BUFFERS.pos_ring[slot][: staged.n].numpy().copy()
+                    )
+                else:
+                    staged.step.row_pos = None
+                _ingest_rows(rows, staged.step)
+
+            has_pos = False
+            if _STEP.positions_gpu is not None and _STEP.li_gpu is not None:
+                with suppress(Exception):
+                    pos_sel = _STEP.positions_gpu[_BUFFERS.idx[:n]]
+                    _BUFFERS.pos_ring[slot][:n].copy_(pos_sel[:n], non_blocking=True)
+                    has_pos = True
+
+            _BUFFERS.rows_ring[slot][:n].copy_(_BUFFERS.out[:n], non_blocking=True)
+            event = _BUFFERS.events[slot]
+            event.record()
+            meta = _Step(
+                req_ids=_STEP.req_ids,
+                slot_to_req=_STEP.slot_to_req,
+                n_logits=n,
+                row_slot=_STEP.row_slot,
+                spec=_STEP.spec,
+            )
+            _STAGED.append(_Staged(slot=slot, event=event, n=n, step=meta, has_pos=has_pos))
+    finally:
+        # Always reset _STEP so dummy/profile/failed steps never re-ingest stale metadata
+        _reset_step()
+
+
+def _find_model_runner_cls() -> type[Any] | None:
+    """Resolve GPUModelRunner across vLLM MRV2 (0.25+ default) and MRV1 (0.8-0.24)."""
+    for mod_path in (
+        "vllm.v1.worker.gpu.model_runner",
+        "vllm.v1.worker.gpu_model_runner",
+    ):
+        try:
+            mod = importlib.import_module(mod_path)
+            cls: type[Any] | None = getattr(mod, "GPUModelRunner", None)
+            if isinstance(cls, type):
+                return cls
+        except ImportError:
+            continue
+    return None
 
 
 def _patch_model_runner() -> None:
     global _PATCHED  # noqa: PLW0603
     if _PATCHED:
         return
-    try:
-        from vllm.v1.worker.gpu.model_runner import GPUModelRunner
-    except ImportError:
+    runner_cls = _find_model_runner_cls()
+    if runner_cls is None:
+        _LOG.warning(
+            "PoME vLLM plugin could not find GPUModelRunner (checked MRV2 and MRV1 paths); "
+            "capture disabled"
+        )
         return
-    original_prep = GPUModelRunner.prepare_inputs
-    original_exec = GPUModelRunner.execute_model
+
+    original_prep = getattr(runner_cls, "prepare_inputs", None)
+    original_exec = getattr(runner_cls, "execute_model", None)
+    if original_prep is None or original_exec is None:
+        _LOG.warning("GPUModelRunner missing prepare_inputs/execute_model; capture disabled")
+        return
 
     def wrapped_prep(self: Any, *args: Any, **kwargs: Any) -> Any:
         input_batch = original_prep(self, *args, **kwargs)
@@ -420,6 +506,7 @@ def _patch_model_runner() -> None:
             else:
                 _snapshot(self, input_batch)
         except Exception as exc:  # noqa: BLE001
+            _reset_step()
             _dbg("snapshot_error", error=str(exc)[:120])
         return input_batch
 
@@ -436,73 +523,85 @@ def _patch_model_runner() -> None:
             else:
                 _drain()
         except Exception as exc:  # noqa: BLE001
+            _reset_step()
             _dbg("drain_error", error=str(exc)[:120])
         return out
 
-    GPUModelRunner.prepare_inputs = wrapped_prep
-    GPUModelRunner.execute_model = wrapped_exec
+    runner_cls.prepare_inputs = wrapped_prep
+    runner_cls.execute_model = wrapped_exec
     _patch_scheduler()
+    _STORE.start_sweeper(_collect_staged)
     _PATCHED = True
 
 
-def _make_wrapper(base_cls: type) -> type:
-    class PoMEWrapper(base_cls):  # type: ignore[misc, valid-type]
+def _make_wrapper(base_cls: type[Any]) -> type[Any]:
+    class PoMEWrapper(base_cls):  # type: ignore[misc]
         def __init__(self, *, vllm_config: Any, prefix: str = "") -> None:
             super().__init__(vllm_config=vllm_config, prefix=prefix)
-            max_seqs = 8
+            max_seqs = 64
             with suppress(Exception):
-                max_seqs = int(vllm_config.scheduler_config.max_num_seqs)
-            hidden = 0
+                max_seqs = max(8, int(vllm_config.scheduler_config.max_num_seqs))
+            self._pome_max_rows = max_seqs * 16 + 16
+            # Eagerly pre-allocate persistent device & pinned-host buffers OUTSIDE
+            # torch.compile / CUDA-graph capture so forward() executes only pure
+            # CUDA ops on fixed-address device buffers (compatible with vLLM 0.34+
+            # Piecewise & Full CUDA graphs and AOT torch.compile caching).
             with suppress(Exception):
-                hidden = int(vllm_config.model_config.hf_config.hidden_size)
-            if hidden > 0:
-                _ensure_buffers(max_seqs * 16 + 16, hidden)
-            self._pome_install_norm_gather()
+                hidden = int(vllm_config.model_config.get_hidden_size())
+                first_param = next(self.parameters(), None)
+                if first_param is not None and first_param.is_cuda:
+                    _ensure_buffers(
+                        self._pome_max_rows,
+                        hidden,
+                        dtype=first_param.dtype,
+                        device=first_param.device,
+                    )
 
-        def _pome_install_norm_gather(self) -> None:
-            norm = self.model.norm
-            orig_forward = norm.forward
-
-            def wrapped_forward(*args: Any, **kwargs: Any) -> Any:
-                y = orig_forward(*args, **kwargs)
-                if _BUFFERS.idx is None:
-                    return y
-                yf = y[0] if isinstance(y, tuple) else y
-                if yf.dim() == 3:
-                    yf = yf.reshape(-1, yf.shape[-1])
-                m = min(_BUFFERS.max_rows, yf.shape[0])
-                if m > 0:
-                    # device clamp with a COMPILE-TIME-STATIC bound: torch.compile
-                    # traces this forward, and during piecewise CUDA-graph capture
-                    # the bucket shape is smaller than indices left by a previous
-                    # (larger) step — the clamp keeps the gathered indices in
-                    # bounds inside every compiled/captured variant
-                    idx = _BUFFERS.idx[:m].clamp(max=yf.shape[0] - 1)
-                    torch.index_select(yf, 0, idx, out=_BUFFERS.out[:m])
+        def forward(self, *args: Any, **kwargs: Any) -> Any:
+            y = super().forward(*args, **kwargs)
+            yf = y[0] if isinstance(y, tuple) else y
+            if not isinstance(yf, torch.Tensor) or yf.dim() < 2 or not yf.is_cuda:
                 return y
-
-            norm.forward = wrapped_forward
+            if yf.dim() == 3:
+                yf = yf.reshape(-1, yf.shape[-1])
+            if _BUFFERS.idx is None:
+                if not _ensure_buffers(
+                    self._pome_max_rows, int(yf.shape[-1]), dtype=yf.dtype, device=yf.device
+                ):
+                    return y
+            elif int(_BUFFERS.hidden) != int(yf.shape[-1]):
+                return y
+            m = min(_BUFFERS.max_rows, int(yf.shape[0]))
+            if m > 0:
+                idx = _BUFFERS.idx[:m].clamp(min=0, max=yf.shape[0] - 1)
+                if yf.dtype == _BUFFERS.out.dtype:
+                    torch.index_select(yf, 0, idx, out=_BUFFERS.out[:m])
+                else:
+                    _BUFFERS.out[:m].copy_(torch.index_select(yf, 0, idx))
+            return y
 
     PoMEWrapper.__name__ = f"PoME{base_cls.__name__}"
     return PoMEWrapper
 
 
 def register() -> None:
-    """Entry point for vllm.general_plugins: wrap known architectures."""
+    """Entry point for `vllm.general_plugins`: opt-in via `POME_ENABLE=1`."""
     global _REGISTERED  # noqa: PLW0603
     if _REGISTERED:
         return
+    if os.environ.get("POME_ENABLE") != "1" or os.environ.get("POME_DISABLE") == "1":
+        return  # strictly opt-in: never patch unrelated vLLM processes
     _REGISTERED = True
-    if os.environ.get("POME_DISABLE") == "1":
-        return  # provider opted out (e.g. the cheap backend in multi-model rigs)
+
     from vllm.model_executor.models.registry import ModelRegistry
 
-    candidates = [
-        ("vllm.model_executor.models.qwen3", "Qwen3ForCausalLM"),
-        ("vllm.model_executor.models.qwen2", "Qwen2ForCausalLM"),
-        ("vllm.model_executor.models.llama", "LlamaForCausalLM"),
-    ]
-    import importlib
+    candidates = list(_DEFAULT_ARCHITECTURES)
+    extra = os.environ.get("POME_WRAP_ARCHS", "").strip()
+    if extra:
+        for spec in extra.split(","):
+            if ":" in spec:
+                mod_name, cls_name = spec.split(":", 1)
+                candidates.append((mod_name.strip(), cls_name.strip()))
 
     registered = False
     for module_name, cls_name in candidates:
@@ -520,4 +619,4 @@ def register() -> None:
 try:
     import torch
 except ImportError:  # pragma: no cover - plugin only loads where vllm lives
-    torch = None  # type: ignore[assignment]
+    torch = None

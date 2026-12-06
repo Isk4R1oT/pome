@@ -1,3 +1,6 @@
+from __future__ import annotations
+
+from datetime import UTC, datetime
 from pathlib import Path
 
 import numpy as np
@@ -5,7 +8,7 @@ import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from pome.envelope import ResponseEnvelope, request_digest
-from pome.manifest import ModelManifest, PublisherKind
+from pome.manifest import ModelManifest, ProofProfile, PublisherKind
 from pome.proofs.naive import NaiveCongruenceEngine
 from pome.verifier import (
     DictManifestRegistry,
@@ -13,6 +16,10 @@ from pome.verifier import (
     Tier,
     Verifier,
 )
+
+
+def _now_iso() -> str:
+    return datetime.now(tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 @pytest.fixture
@@ -28,6 +35,13 @@ def signed_manifest(tmp_path: Path) -> ModelManifest:
         model_revision="rev1",
         publisher_kind=PublisherKind.SELF,
         public_key=private_key.public_key(),
+        proof_profile=ProofProfile(
+            system="pome-naive",
+            system_version="0.2",
+            chunk_size=8,
+            top_k=8,
+            max_mismatch_ratio=0.15,
+        ),
     )
     manifest.sign(private_key)
     return manifest
@@ -39,6 +53,7 @@ class FakeReference:
     def __init__(self, hidden: np.ndarray) -> None:
         self._hidden = hidden
         self._offset = 0
+        self.seen_prompts: list[list[int]] = []
 
     def last_hidden_states_for_chunk(
         self,
@@ -46,6 +61,7 @@ class FakeReference:
         chunk_token_ids: tuple[int, ...],
         preceding_generated: list[int],
     ) -> np.ndarray:
+        self.seen_prompts.append(list(prompt_token_ids))
         n = len(chunk_token_ids)
         rows = self._hidden[self._offset : self._offset + n]
         self._offset += n
@@ -66,26 +82,33 @@ def _build_envelope(manifest: ModelManifest, hidden: np.ndarray, nonce: str) -> 
         chunks=chunks,
         nonce=nonce,
         engine_name="vllm",
-        engine_version="0.32.0",
+        engine_version="0.25.0",
         engine_gpu="RTX 4090",
-        issued_at="2026-11-23T00:00:00Z",
+        issued_at=_now_iso(),
     )
 
 
 def _verifier(manifest: ModelManifest, **policy_kwargs: object) -> Verifier:
     return Verifier(
         registry=DictManifestRegistry({manifest.digest(): manifest}),
-        policy=Policy(**policy_kwargs),
+        policy=Policy(**policy_kwargs),  # type: ignore[arg-type]
     )
 
 
 def test_verified_soft(signed_manifest: ModelManifest) -> None:
     hidden = np.random.default_rng(0).normal(size=(16, 64)).astype(np.float32)
     env = _build_envelope(signed_manifest, hidden, nonce="n1")
+    ref = FakeReference(hidden)
     verdict = _verifier(signed_manifest).verify(
-        env, env.request_digest, FakeReference(hidden), NaiveCongruenceEngine(chunk_size=8, top_k=8)
+        env,
+        env.request_digest,
+        ref,
+        NaiveCongruenceEngine(chunk_size=8, top_k=8),
+        prompt_token_ids=[99],
     )
     assert verdict.tier == Tier.VERIFIED_SOFT
+    assert verdict.meets_policy is True
+    assert ref.seen_prompts == [[99], [99]]
 
 
 def test_unknown_manifest_unsupported(signed_manifest: ModelManifest) -> None:
@@ -123,6 +146,7 @@ def test_model_substitution_rejected(signed_manifest: ModelManifest) -> None:
         env.request_digest,
         FakeReference(reference_hidden),
         NaiveCongruenceEngine(chunk_size=8, top_k=8),
+        prompt_token_ids=[99],
     )
     assert verdict.tier == Tier.REJECTED
 
@@ -139,32 +163,30 @@ def test_no_reference_degraded(signed_manifest: ModelManifest) -> None:
     env = _build_envelope(signed_manifest, hidden, nonce="n1")
     verdict = _verifier(signed_manifest).verify(env, env.request_digest)
     assert verdict.tier == Tier.DEGRADED
+    assert verdict.meets_policy is False
 
 
 def test_partial_coverage_degraded(signed_manifest: ModelManifest) -> None:
     hidden = np.random.default_rng(0).normal(size=(16, 64)).astype(np.float32)
     env = _build_envelope(signed_manifest, hidden, nonce="n1")
-    chunks = tuple(
-        type(c)(index=c.index, token_ids=c.token_ids, proof=b"", prev_digest=c.prev_digest)
-        if c.index == 1
-        else c
-        for c in env.chunks
-    )
-    stripped = ResponseEnvelope(
+    stripped = ResponseEnvelope.assemble(
         manifest_ref=env.manifest_ref,
         request_digest=env.request_digest,
-        chunks=chunks,
-        issued_at=env.issued_at,
-        nonce=env.nonce,
-        tier_hint=env.tier_hint,
+        chunks=[
+            (env.chunks[0].token_ids, env.chunks[0].proof),
+            (env.chunks[1].token_ids, b""),
+        ],
+        nonce="n2",
         engine_name=env.engine_name,
         engine_version=env.engine_version,
         engine_gpu=env.engine_gpu,
+        issued_at=env.issued_at,
     )
     verdict = _verifier(signed_manifest).verify(
         stripped,
         stripped.request_digest,
         FakeReference(hidden),
         NaiveCongruenceEngine(chunk_size=8, top_k=8),
+        prompt_token_ids=[99],
     )
     assert verdict.tier == Tier.DEGRADED

@@ -1,42 +1,48 @@
-# Verification Scheme: трёхскоростная верификация
+# Three-Speed Verification Scheme & Economics
 
-Верхний слой доверия над протоколом PoME. Протокол (спека 02) даёт «согласованность с манифестом»; эта схема даёт «определённость, где она нужна», удерживая средний налог ~12%.
+The trust and auditing layer above the PoME protocol. While the wire protocol (`02-protocol-spec.md`) verifies consistency between a response and a manifest, this scheme governs **when** to spend verification compute so that honest serving is a rational equilibrium at an amortized verification overhead of ~10–12%.
 
-## Скорости
+## Three Verification Speeds
 
+```text
+Speed 1 (Default, ~0 verifier cost)   Speed 2 (Adaptive Audit, ~1–2%)       Speed 3 (On-Demand, 1x)
+───────────────────────────────────   ───────────────────────────────       ───────────────────────
+Every response carries activation     Verifier samples x% of responses      Client marks a high-stakes
+proofs + hash chain. Forging valid    for single-pass O(L) prefill          request `verify:full` ->
+proofs requires running the target    recomputation + lm_head check.        independent reference
+model. Default deterrence.            Detection compounds via reputation.   verification (+1 execution).
 ```
-Скорость 1 (дефолт, ~0)             Скорость 2 (аудит, ~1–2%)          Скорость 3 (по требованию, 1×)
-────────────────────────           ─────────────────────────          ─────────────────────────
-Каждый ответ несёт proofs +        Верификатор случайно берёт x%      Клиент помечает запрос
-hash-chain. Подделка proofs        ответов, делает полную             verify:full → независимый
-требует исполнения модели.         реэкзекуцию (prefill-валидация    пересчёт (temp=0/seeded) +
-Детерренция по умолчанию.          дешевле генерации). Детект          сравнение. Оплата +1 исполнение.
-                                   накапливается с репутацией.
-```
 
-- Скорость 3 — семантика: «ответ воспроизводится эталонной моделью из этого запроса». При temp=0 — побитово; при sampling — «из того же распределения + proofs сходятся». Формулировка честная, без обещаний «абсолютной точности».
-- Потребители скорости 3: регуляторная проверка конкретного ответа, арбитраж в маркетплейсе, число для публикации.
+- **Single-pass prefill advantage:** Because causal transformers compute all $G$ hidden states in one prefill pass over `prompt + generated[:-1]`, Speed 2 verification is **10–100x faster** than autoregressive decode (compute-bound instead of memory-bandwidth-bound).
+- **Speed 3 semantics:** Under `temperature = 0`, outputs match within kernel-nondeterminism bounds; under sampling (`temperature > 0`), Speed 3 proves activation congruence plus token plausibility (`lm_head` top-k / logprob margin).
 
-## Золотые задания (закрытие спекулятивной подмены)
+## Closing Speculative / Ghost Substitution with Canaries
 
-2% запросов — контрольные с известным ответом, криптографически неотличимые от боевых (свежее золото, ротация). Детекция спекулятивной подмены на длине L≈1000 токенов при p_div≈2%/токен: g ≈ 1. Адаптивный противник, честно решающий контроли, золото не ловит — это ограничение декларировано; против него остаются скорости 2–3.
+Statistical activation proofs cannot alone distinguish whether the target model *generated* the tokens or merely *scored* tokens produced by a cheaper ghost model. To close this gap:
 
-## Репутационно-адаптивный аудит
+- A small fraction ($f \approx 2\%$) of requests are rotated **canary tasks** with known reference answers, indistinguishable from production traffic.
+- Over sequence length $L \approx 1000$ with per-token divergence probability $p_{\text{div}} \approx 2\%$, a ghost model diverges from the target distribution with probability $g \approx 1$.
+- Canary pools (`pome.pool`) are signed by the auditing service and kept confidential from inference operators.
 
-Новый узел: аудит 20% / золото 10%. За 100 чистых батчей — мультипликативное снижение частоты (β=0.7). Любой fail → blacklist + slash. Обоснование адаптивности: Karger-Oh-Shah показали отсутствие порядкового выигрыша адаптивности для fleeting workers; стабильные идентифицируемые GPU-узлы — ровно тот случай, где она есть (Sarmenta credibility; Sonnek et al. 2007).
+## Reputation-Adaptive Auditing (`pome.audit`)
 
-## Налоговый стек (целевое значение)
+- New or untrusted operators start at a high audit rate ($s_0 = 20\%$).
+- After every `window` (e.g., 100) consecutive clean responses, the audit rate decays multiplicatively ($\beta = 0.7$) down to a floor (`min_rate = 2%`).
+- Any verification failure resets the audit rate immediately to `100%` (and triggers slashing/blacklisting in decentralized networks).
+- Audit selection uses `secrets.SystemRandom` so operators cannot predict audited requests.
 
-| Компонент | Доля |
+## Target Verification Tax Budget
+
+| Component | Amortized Share |
 |---|---|
-| Валидация proofs (25% батчей × ~0.3 стоимости) | ~7.5% |
-| Полная реэкзекуция | 2% |
-| Золотые задания | 2% |
-| Генерация proofs | <1% |
-| **Итого** | **≈12%** |
+| Prefill proof validation (25% batches x ~0.3x decode cost) | ~7.5% |
+| Selective full re-execution | 2.0% |
+| Rotated canary tasks | 2.0% |
+| In-engine capture & proof generation | <1–2% |
+| **Total** | **~12%** |
 
-Равновесная честность: читинг выгоден iff Δ > d·S (Δ — выгода подмены, d — вероятность детекции за батч, S — штраф). При полном читинге d ≈ s+a ≈ 0.27 ⇒ S ≈ 3–4 цены батча + отзыв выплат за окно детекции. Спекулятивная подмена: d = f·g ≈ 0.02 ⇒ S ≈ 50 цен батча — достижимо репутационно (поток будущих выплат), не stake-деньгами.
+Equilibrium honesty holds when the economic gain from substituting a cheaper model $\Delta$ satisfies $\Delta < d \cdot S$, where $d$ is the per-batch detection probability and $S$ is the penalty (slashed stake or lost future revenue stream).
 
-## Голосование отвергнуто
+## Why Not k-of-n Redundant Voting?
 
-k-of-n majority стоит m× вычислений и не ловит систематическую подмену (коррелированные отказы: Knight–Leveson 1986 — до 8 из 27 «независимых» версий на одном входе). Золото + proofs ортогональны и дешевле.
+Naive $k$-of-$n$ redundant execution costs $n\times$ inference compute and still fails against correlated substitution (when multiple workers run the same cheaper quant/model). Activation proofs plus rotated canaries are orthogonal and an order of magnitude cheaper.

@@ -3,20 +3,38 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [project]
-name = "pome"
-version = "0.1.0"
-description = "Proof of Model Execution: verifiable LLM inference protocol (manifest + envelope + activation proofs)"
+name = "pome-verify"
+version = "0.2.0"
+description = "Proof of Model Execution: verifiable LLM inference protocol, single-pass O(L) verifier SDK, and CUDA-graph-safe vLLM/SGLang capture plugins"
 readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "Apache-2.0" }
+authors = [{ name = "PoME contributors" }]
+keywords = ["llm", "inference", "vllm", "sglang", "verification", "toploc", "security", "ai-infra"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: Apache Software License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+    "Topic :: Security :: Cryptography",
+]
 dependencies = [
     "cryptography>=42.0",
     "numpy>=1.26",
 ]
 
+[project.urls]
+Homepage = "https://github.com/Isk4R1oT/pome"
+Repository = "https://github.com/Isk4R1oT/pome"
+Issues = "https://github.com/Isk4R1oT/pome/issues"
+
 [project.optional-dependencies]
 toploc = ["toploc"]
-instrument = ["torch"]
+instrument = ["torch", "transformers"]
 dev = ["pytest>=8.0", "ruff>=0.6", "mypy>=1.10"]
 
 [project.scripts]
@@ -44,7 +62,7 @@ strict = true
 packages = ["pome"]
 
 [[tool.mypy.overrides]]
-module = ["toploc.*", "torch.*", "vllm.*"]
+module = ["toploc.*", "torch.*", "vllm.*", "sglang.*", "transformers.*", "psycopg.*"]
 ignore_missing_imports = true
 
 [[tool.mypy.overrides]]

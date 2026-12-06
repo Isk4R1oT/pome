@@ -1,20 +1,35 @@
 """Protocol negative test vectors.
 
-Named attack scenarios the verifier must reject — the PoME analog of
-FlashProve's protocol-toy-false-files. Every vector is a realistic
-manipulation of an honestly produced envelope, not a synthetic malformed one.
+Named attack scenarios the verifier must reject — every vector is a realistic
+manipulation of an honestly produced envelope.
 """
+
+from __future__ import annotations
+
+from datetime import UTC, datetime
 
 import numpy as np
 import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from pome.envelope import ResponseEnvelope, request_digest
-from pome.manifest import ModelManifest, ProofProfile, PublisherKind, QuantizationSpec
+from pome.manifest import (
+    ModelManifest,
+    ProofProfile,
+    PublisherKind,
+    QuantizationSpec,
+    WeightFile,
+    _key_thumbprint,
+    merkle_root,
+)
 from pome.proofs.naive import NaiveCongruenceEngine
-from pome.verifier import DictManifestRegistry, Tier, Verifier
+from pome.verifier import DictManifestRegistry, Policy, Tier, Verifier
 
 HonestFixture = tuple[ModelManifest, ResponseEnvelope, np.ndarray]
+
+
+def _now_iso() -> str:
+    return datetime.now(tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 @pytest.fixture
@@ -44,19 +59,26 @@ class _Ref:
 
 def _manifest() -> ModelManifest:
     private_key = Ed25519PrivateKey.generate()
+    wf = (WeightFile(name="model.safetensors", size=128, sha256="aa" * 32),)
     m = ModelManifest(
         model_id="test/model",
         model_revision="rev1",
-        weights_merkle_root="aa" * 32,
-        weights_files=(),
+        weights_merkle_root=merkle_root(list(wf)),
+        weights_files=wf,
         tokenizer_digest="bb" * 32,
         config_digest="cc" * 32,
         generation_config_digest="dd" * 32,
         quantization=QuantizationSpec(format="none", bits=16),
-        proof_profile=ProofProfile.default(),
+        proof_profile=ProofProfile(
+            system="pome-naive",
+            system_version="0.2",
+            chunk_size=8,
+            top_k=8,
+            max_mismatch_ratio=0.15,
+        ),
         publisher_kind=PublisherKind.SELF,
-        publisher_key_id="k" * 16,
-        created_at="2026-11-23T00:00:00Z",
+        publisher_key_id=_key_thumbprint(private_key.public_key()),
+        created_at=_now_iso(),
     )
     m.sign(private_key)
     return m
@@ -82,20 +104,29 @@ def _envelope(manifest: ModelManifest, hidden: np.ndarray, nonce: str) -> Respon
         chunks=chunks,
         nonce=nonce,
         engine_name="vllm",
-        engine_version="0.32.0",
+        engine_version="0.25.0",
         engine_gpu="RTX 4090",
-        issued_at="2026-11-23T00:00:01Z",
+        issued_at=_now_iso(),
     )
 
 
 def _verifier(manifest: ModelManifest) -> Verifier:
-    return Verifier(registry=DictManifestRegistry({manifest.digest(): manifest}))
+    return Verifier(
+        registry=DictManifestRegistry({manifest.digest(): manifest}),
+        policy=Policy(freshness_window_seconds=300),
+    )
 
 
 def _verify(manifest: ModelManifest, env: ResponseEnvelope, hidden: np.ndarray) -> Tier:
     return (
         _verifier(manifest)
-        .verify(env, env.request_digest, _Ref(hidden), NaiveCongruenceEngine(chunk_size=8, top_k=8))
+        .verify(
+            env,
+            env.request_digest,
+            _Ref(hidden),
+            NaiveCongruenceEngine(chunk_size=8, top_k=8),
+            prompt_token_ids=[99],
+        )
         .tier
     )
 
@@ -108,30 +139,33 @@ def test_vector_weight_substitution(honest: HonestFixture) -> None:
 
 
 def test_vector_transcript_token_swap(honest: HonestFixture) -> None:
-    """Claimed tokens altered in transit with proofs copied as-is."""
+    """Claimed tokens altered AND hash chain recomputed: proof token commitment catches swap."""
     manifest, env, hidden = honest
     swapped = list(env.chunks[0].token_ids)
     swapped[0] = 777
-    chunk0 = type(env.chunks[0])(
-        index=0,
-        token_ids=tuple(swapped),
-        proof=env.chunks[0].proof,
-        prev_digest=env.chunks[0].prev_digest,
-    )
-    reassembled = ResponseEnvelope(
+    reassembled = ResponseEnvelope.assemble(
         manifest_ref=env.manifest_ref,
         request_digest=env.request_digest,
-        chunks=(chunk0, *env.chunks[1:]),
-        issued_at=env.issued_at,
-        nonce=env.nonce,
-        tier_hint=env.tier_hint,
+        chunks=[
+            (tuple(swapped), env.chunks[0].proof),
+            (env.chunks[1].token_ids, env.chunks[1].proof),
+        ],
+        nonce="n-swapped",
         engine_name=env.engine_name,
         engine_version=env.engine_version,
         engine_gpu=env.engine_gpu,
+        issued_at=env.issued_at,
     )
-    # hash chain is intact (chunk0 keeps its committed digest), but the token
-    # commitment inside the proof must catch the swap during validation.
-    assert _verify(manifest, reassembled, hidden) == Tier.REJECTED
+    assert reassembled.verify_chain()
+    verdict = _verifier(manifest).verify(
+        reassembled,
+        reassembled.request_digest,
+        _Ref(hidden),
+        NaiveCongruenceEngine(chunk_size=8, top_k=8),
+        prompt_token_ids=[99],
+    )
+    assert verdict.tier == Tier.REJECTED
+    assert "token commitment mismatch" in verdict.reason
 
 
 def test_vector_replay(honest: HonestFixture) -> None:
@@ -139,9 +173,9 @@ def test_vector_replay(honest: HonestFixture) -> None:
     manifest, env, hidden = honest
     verifier = _verifier(manifest)
     engine = NaiveCongruenceEngine(chunk_size=8, top_k=8)
-    first = verifier.verify(env, env.request_digest, _Ref(hidden), engine)
-    second = verifier.verify(env, env.request_digest, _Ref(hidden), engine)
-    assert first.tier != Tier.REJECTED
+    first = verifier.verify(env, env.request_digest, _Ref(hidden), engine, prompt_token_ids=[99])
+    second = verifier.verify(env, env.request_digest, _Ref(hidden), engine, prompt_token_ids=[99])
+    assert first.tier == Tier.VERIFIED_SOFT
     assert second.tier == Tier.REJECTED
 
 

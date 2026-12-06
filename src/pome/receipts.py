@@ -1,18 +1,20 @@
 """PoME receipts: signed statements that a verification verdict happened.
 
 A receipt binds {manifest, request hash, response hash, tier, timestamp,
-operator} and is signed by the PoME service key. It is the monetizable
-artifact: an auditor, regulator or counterparty can verify it offline with
-the service public key — without seeing any content. The service never
-learns prompts or responses: only digests cross the wire.
-
-Signing key: from POME_SERVICE_KEY (hex, 32 bytes) in production; ephemeral
-in tests. Public key published at /.well-known/pome.json.
+operator, attester} and is signed by the PoME service key with explicit
+domain separation (`pome-receipt-v0.1:`). An auditor or counterparty can
+verify it offline with the service public key without seeing any prompts
+or responses.
 """
 
 from __future__ import annotations
 
+import base64
+import binascii
+import os
+import secrets
 import time
+import warnings
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -25,6 +27,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import (
 from pome.canonical import canonical_json_bytes, sha256_hex
 
 RECEIPT_VERSION = "0.1"
+_RECEIPT_DOMAIN = b"pome-receipt-v0.1:"
 
 
 @dataclass(frozen=True)
@@ -39,6 +42,7 @@ class Receipt:
     operator: str
     service_key_id: str
     signature: str
+    attester: str = ""
 
     def unsigned_dict(self) -> dict[str, Any]:
         return {
@@ -51,6 +55,7 @@ class Receipt:
             "tier": self.tier,
             "coverage": self.coverage,
             "operator": self.operator,
+            "attester": self.attester,
             "service_key_id": self.service_key_id,
         }
 
@@ -69,18 +74,23 @@ class ReceiptSigner:
     """Service-side signer. One per deployment; key from env in prod."""
 
     private_key: Ed25519PrivateKey = field(default_factory=Ed25519PrivateKey.generate)
-    _counter: int = 0
 
     @classmethod
-    def from_env(cls, env_var: str = "POME_SERVICE_KEY") -> ReceiptSigner:
-        """Persistent identity: the hex-encoded 32-byte key from the environment.
-        Without it every restart silently invalidates all previously issued
-        receipts — the registry forgets who it was."""
-        import os
-
+    def from_env(
+        cls, env_var: str = "POME_SERVICE_KEY", *, require: bool = False
+    ) -> ReceiptSigner:
+        """Load persistent hex-encoded 32-byte Ed25519 key from environment."""
         raw = os.environ.get(env_var)
         if raw:
             return cls(private_key=Ed25519PrivateKey.from_private_bytes(bytes.fromhex(raw)))
+        if require:
+            raise RuntimeError(f"required signing key env var {env_var} is not set")
+        warnings.warn(
+            f"{env_var} is unset; generating ephemeral Ed25519 key "
+            "(all receipts invalidated on restart)",
+            RuntimeWarning,
+            stacklevel=2,
+        )
         return cls()
 
     @property
@@ -99,11 +109,12 @@ class ReceiptSigner:
         tier: str,
         coverage: str,
         operator: str,
+        attester: str = "",
     ) -> Receipt:
-        self._counter += 1
         issued_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        entropy = secrets.token_hex(12)
         rid = sha256_hex(
-            f"{self.key_id}:{issued_at}:{self._counter}:{request_hash}".encode()
+            f"{self.key_id}:{issued_at}:{entropy}:{request_hash}".encode()
         )[:24]
         unsigned = Receipt(
             receipt_id=rid,
@@ -114,39 +125,50 @@ class ReceiptSigner:
             tier=tier,
             coverage=coverage,
             operator=operator,
+            attester=attester,
             service_key_id=self.key_id,
             signature="",
         )
-        sig = self.private_key.sign(canonical_json_bytes(unsigned.unsigned_dict()))
-        import base64
-
+        sig = self.private_key.sign(
+            _RECEIPT_DOMAIN + canonical_json_bytes(unsigned.unsigned_dict())
+        )
         return Receipt(
-            **{**unsigned.__dict__, "signature": base64.urlsafe_b64encode(sig).decode().rstrip("=")}
+            **{
+                **unsigned.__dict__,
+                "signature": base64.urlsafe_b64encode(sig).decode("ascii").rstrip("="),
+            }
         )
 
 
 def receipt_from_dict(data: dict[str, Any]) -> Receipt:
-    keys = {
-        "receipt_id",
-        "issued_at",
-        "manifest_ref",
-        "request_hash",
-        "response_hash",
-        "tier",
-        "coverage",
-        "operator",
-        "service_key_id",
-        "signature",
-    }
-    return Receipt(**{k: v for k, v in data.items() if k in keys})
+    version = data.get("pome_receipt_version")
+    if version is not None and version != RECEIPT_VERSION:
+        raise ValueError(f"unsupported receipt version: {version}")
+    return Receipt(
+        receipt_id=str(data["receipt_id"]),
+        issued_at=str(data["issued_at"]),
+        manifest_ref=str(data["manifest_ref"]),
+        request_hash=str(data["request_hash"]),
+        response_hash=str(data["response_hash"]),
+        tier=str(data["tier"]),
+        coverage=str(data["coverage"]),
+        operator=str(data["operator"]),
+        attester=str(data.get("attester", "")),
+        service_key_id=str(data["service_key_id"]),
+        signature=str(data["signature"]),
+    )
 
 
 def verify_receipt(receipt: Receipt, public_key: Ed25519PublicKey) -> bool:
-    import base64
-
-    sig = base64.urlsafe_b64decode(receipt.signature + "=" * (-len(receipt.signature) % 4))
-    try:
-        public_key.verify(sig, canonical_json_bytes(receipt.unsigned_dict()))
-    except InvalidSignature:
+    if receipt.service_key_id != _key_id(public_key):
         return False
-    return receipt.service_key_id == _key_id(public_key)
+    try:
+        sig = base64.urlsafe_b64decode(
+            receipt.signature + "=" * (-len(receipt.signature) % 4)
+        )
+        public_key.verify(
+            sig, _RECEIPT_DOMAIN + canonical_json_bytes(receipt.unsigned_dict())
+        )
+    except (InvalidSignature, ValueError, binascii.Error):
+        return False
+    return True

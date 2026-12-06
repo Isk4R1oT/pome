@@ -1,11 +1,8 @@
 """Agent trajectory chaining: bind a sequence of inference calls into one
-attested chain. Each call's envelope references the previous call's
-chain_head; tampering with any intermediate step (tool result, message,
-sub-call output) breaks every subsequent link.
+cryptographically linked chain.
 
-Usage: the client passes `prev_ref` (the previous envelope's chain_head) with
-the next request; the provider assembles envelopes with `prev_ref` set; the
-verifier checks the chain after verifying each envelope.
+Each envelope includes `prev_ref` inside its genesis digest, so tampering with
+`prev_ref` or any intermediate chunk breaks `verify_chain()`.
 """
 
 from __future__ import annotations
@@ -28,7 +25,7 @@ class TrajectoryLink:
 
 @dataclass
 class Trajectory:
-    """Client-side trajectory verifier: follows the envelope chain."""
+    """Client-side trajectory verifier: follows and verifies the envelope chain."""
 
     links: list[TrajectoryLink] = field(default_factory=list)
 
@@ -36,6 +33,8 @@ class Trajectory:
         return self.links[-1].chain_head if self.links else GENESIS
 
     def append(self, envelope: ResponseEnvelope) -> TrajectoryLink:
+        if not envelope.verify_chain():
+            raise TrajectoryError("envelope internal hash chain is invalid")
         if envelope.prev_ref != self.expected_prev():
             raise TrajectoryError(
                 f"broken chain: expected prev {self.expected_prev()[:16]}, "

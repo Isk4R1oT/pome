@@ -1,16 +1,15 @@
 """Signed canary pools: closed content, open mechanism.
 
-The pool FILE is signed by the PoME service key; clients verify the signature
-before trusting canaries. Content rotates by version. In production the
-actual prompts/expected prefixes are the one real secret of the system
-(operators must not recognize control tasks); this module is the mechanism,
-not the secret.
+The pool file is signed by the PoME service key with explicit domain separation
+(`pome-pool-v0.1:`); clients verify the signature before trusting canaries.
 """
 
 from __future__ import annotations
 
 import base64
+import binascii
 import json
+import time
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -20,7 +19,10 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import (
     Ed25519PublicKey,
 )
 
-from pome.canonical import canonical_json_bytes
+from pome.canonical import canonical_json_bytes, canonical_json_str
+
+POOL_VERSION = "0.1"
+_POOL_DOMAIN = b"pome-pool-v0.1:"
 
 
 @dataclass(frozen=True)
@@ -33,7 +35,7 @@ class CanaryPool:
 
     def unsigned_dict(self) -> dict[str, Any]:
         return {
-            "pome_pool_version": "0.1",
+            "pome_pool_version": POOL_VERSION,
             "pool_id": self.pool_id,
             "version": self.version,
             "created_at": self.created_at,
@@ -43,11 +45,14 @@ class CanaryPool:
     def to_json(self) -> str:
         d = self.unsigned_dict()
         d["signature"] = self.signature
-        return json.dumps(d, sort_keys=True, separators=(",", ":"))
+        return canonical_json_str(d)
 
     @classmethod
     def from_json(cls, raw: str) -> CanaryPool:
         d = json.loads(raw)
+        version = d.get("pome_pool_version")
+        if version != POOL_VERSION:
+            raise ValueError(f"unsupported pool version: {version}")
         return cls(
             pool_id=str(d["pool_id"]),
             version=int(d["version"]),
@@ -62,8 +67,6 @@ class PoolSigner:
     private_key: Ed25519PrivateKey = field(default_factory=Ed25519PrivateKey.generate)
 
     def sign(self, pool_id: str, version: int, canaries: list[dict[str, Any]]) -> CanaryPool:
-        import time
-
         created = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         unsigned = CanaryPool(
             pool_id=pool_id,
@@ -72,19 +75,21 @@ class PoolSigner:
             canaries=tuple(canaries),
             signature="",
         )
-        sig = self.private_key.sign(canonical_json_bytes(unsigned.unsigned_dict()))
+        sig = self.private_key.sign(
+            _POOL_DOMAIN + canonical_json_bytes(unsigned.unsigned_dict())
+        )
         return CanaryPool(
             **{
                 **unsigned.__dict__,
-                "signature": base64.urlsafe_b64encode(sig).decode().rstrip("="),
+                "signature": base64.urlsafe_b64encode(sig).decode("ascii").rstrip("="),
             }
         )
 
 
 def verify_pool(pool: CanaryPool, public_key: Ed25519PublicKey) -> bool:
-    sig = base64.urlsafe_b64decode(pool.signature + "=" * (-len(pool.signature) % 4))
     try:
-        public_key.verify(sig, canonical_json_bytes(pool.unsigned_dict()))
-    except InvalidSignature:
+        sig = base64.urlsafe_b64decode(pool.signature + "=" * (-len(pool.signature) % 4))
+        public_key.verify(sig, _POOL_DOMAIN + canonical_json_bytes(pool.unsigned_dict()))
+    except (InvalidSignature, ValueError, binascii.Error):
         return False
     return True

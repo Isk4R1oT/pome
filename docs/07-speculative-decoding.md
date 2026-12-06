@@ -1,61 +1,30 @@
-# Speculative decoding и PoME: что аттестуется, что нет
+# Speculative Decoding and PoME: What Is Attested and What Is Not
 
-Отрабатывает вопрос: «драфтер-модель генерирует, основная её проверяет — можно
-ли из внутренних состояний verify-прохода достать и сверить?». Короткий ответ:
-**да, и это ровно та же механика, что обычный верify-проход — proofs встают на
-позиции целевой модели; но одну вещь spec decoding не даёт аттестовать, и её
-закрывают канарейки.**
+This note clarifies how PoME behaves when an operator serves a model with lossless speculative decoding (e.g., draft model or EAGLE/MTP heads).
 
-## Как устроен spec decoding (lossless)
+**Short answer:** Yes — PoME captures and verifies the target model's verify-pass activations on all accepted token positions, using the exact same proof mechanics as standard decoding. However, speculative decoding introduces two properties that activation proofs alone do not attest, which remain covered by canary tasks and emitted-token checks.
 
-1. Draft-модель (дешёвая) предлагает k токенов.
-2. Target-модель **одним параллельным forward'ом** считает вероятности на всех
-   k предложенных позициях (verify pass) и принимает префикс по acceptance-правилу.
-3. Принятые токены — из распределения target-модели by construction (lossless).
+## How Lossless Speculative Decoding Works
 
-## Что видит PoME-захват
+1. A lightweight draft model proposes $k$ candidate tokens.
+2. The target model runs **one parallel verify forward pass** over all $k$ positions and accepts a prefix according to the speculative acceptance rule.
+3. Accepted tokens follow the target model's exact distribution by construction.
 
-Target-модель в verify-проходе вычисляет hidden states **на всех k позициях**
-(и принятых, и отклонённых). Наши rows — это её собственные активации по
-фактической последовательности токенов; они ничем не отличаются от обычного
-decode-шага, просто приходят пачкой n>1 за один forward.
+## What PoME Captures
 
-Отсюда:
-- **Аттестуется:** «target-модель обработала именно эту последовательность и
-  её активации в этих позициях такие» — ровно то же свойство, что без спекуляции.
-  Наш плагин v0.2 уже эмитит все rows для сегментов с n>1 (это и был фикс
-  «two-token forward»); при спекуляции такие сегменты — норма, а не аномалия.
-- **Стоимость верификации** не меняется: верификатор пересчитывает те же
-  позиции prefill'ом эталонной модели. Спекуляция сокращает работу у провайдера,
-  не у верификатора.
+During the target model's verify pass, the final decoder norm computes hidden states for **all $k$ positions** (both accepted and rejected). PoME's plugins:
 
-## Что spec decoding НЕ аттестует
+- Explicitly **skip draft-worker runners** (`is_draft_worker`) so draft activations never overwrite target capture buffers.
+- Key captured rows by **absolute sequence position**: if a draft tail is rejected and recomputed on the next verify step, the last write at that position wins — matching the final accepted transcript.
+- Require no change in verifier cost: the verifier still performs one $O(L)$ prefill pass over `prompt + generated[:-1]`.
 
-1. **Корректность acceptance-правила.** Proofs проверяют активации target-модели,
-   а не то, что принятие токенов шло по её вероятностям. Движок с нечестной
-   acceptance-логикой может выдавать токены не из распределения target; proofs
-   этого не увидят (активации по выданным токенам честные). Это та же категория,
-   что «нечестный сэмплер»: proof-of-distribution требует commitment к
-   случайности — research-grade, вне текущего протокола.
-2. **Авторство генерации.** Как и в обычном режиме: proofs доказывают
-   согласованность транскрипта с моделью, не то, что модель «сама придумала»
-   токены. Атака «ghost генерит, target чеканит proofs по готовому тексту»
-   работает в спеке точно так же — и закрывается канарейками у клиента.
+## What Speculative Decoding Does NOT Attest
 
-## Практическое следствие для матрицы
+1. **Acceptance-rule faithfulness:** Activation proofs prove that the target model computed hidden states over the emitted sequence, not that the engine faithfully applied the rejection-sampling rule. Checking `lm_head(ref_hidden)` catches blatantly out-of-distribution tokens, while subtle distribution skew requires canary tasks (or VRF-committed sampling, out of scope for v0.2).
+2. **Generation authorship:** Just as in standard decoding, activation proofs do not stop a "ghost generates, target signs proofs" attack; rotated canary tasks close this vector.
 
-- Атака «подменить draft» (гнать дешёвый draft с несовместимой моделью) ломает
-  lossless-свойство → деградирует качество → ловят канарейки, не proofs.
-- Атака «подменить target» ловится proofs (активации не сойдутся).
-- Наш захват под спекуляцией: сегменты n>1 append-all — выравнивание сохраняется;
-  валидация на живом движке с `--speculative-model` — в чек-лист следующего
-  GPU-прогона.
+## Practical Attack Matrix
 
-## Открытые вопросы
-
-1. Верификация distribution-faithfulness (acceptance + sampling) — нужен
-   commitment к случайности (VRF-подобные схемы); вне scope v0.2.
-2. Rejected draft-позиции: их активации тоже есть, но в транскрипт не входят;
-   фиксировать ли их (proof-of-work предка) — не нужно для текущей модели угроз.
-3. Поведение порогов tolerance при draft-индуцированных длинных сегментах
-   (k=4–8 позиций за forward) — проверить эмпирически.
+- **Substituting the target model:** Caught immediately by activation proofs (`REJECTED`).
+- **Substituting a broken/mismatched draft model with dishonest acceptance:** Degrades output distribution -> caught by `lm_head` token checks and rotated canaries.
+- **Honest lossless speculative decoding:** Accepted tokens match target activations -> `VERIFIED-SOFT`.

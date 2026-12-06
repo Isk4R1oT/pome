@@ -1,53 +1,59 @@
-"""Batch-agnostic proof engine: manifest-seeded random projection fingerprints.
+"""EXPERIMENTAL: Manifest-seeded random projection proof baseline.
 
-Design rationale (docs/10-batch-agnostic.md): concurrent continuous batching
-changes low-level kernel reductions (split-KV, GEMM tiling), which flips
-bit-level results and near-tie top-k sets — measured across the literature
-and in our drift runs. Exact top-k fingerprints are therefore brittle under
-batching without any engine changes. Random projections average per-coordinate
-noise: for a row h and noise delta with ||delta|| << ||h||, a fixed projection
-r gives |r·delta| ~ ||delta||/sqrt(H) * O(1) while |r·h| ~ ||h||/sqrt(H) *
-O(1); the relative perturbation of the projection mirrors ||delta||/||h||.
-Coarse quantization (step >> measured cross-batch drift) makes the fingerprint
-batch-agnostic BY CONSTRUCTION, while a substituted model changes h by O(||h||)
-and flips the projections wholesale.
+NOTE: This engine is an experimental research baseline and is NOT recommended
+for production security without empirical calibration (ROC/FNR against adaptive
+surrogates and quantization). For production Tier SOFT verification, use
+`ToplocEngine` (or `NaiveCongruenceEngine` for zero-dependency CPU testing).
 
-The projection matrix is derived from the manifest digest, so the publisher
-(e.g. upstream model signer) fixes the measurement basis; the server cannot
-choose a favorable basis.
-
-Proof layout per chunk: 4-byte token commitment, then per token N int8
-quantized projections.
+Proof layout per chunk: 16-byte domain-separated SHA-256 token commitment,
+then per token `n_projections` int8 quantized projections.
 """
 
 from __future__ import annotations
 
 import hashlib
-import struct
 
 import numpy as np
 from numpy.typing import NDArray
 
-from pome.proofs.base import FloatArray, IntArray, ProofValidationError
+from pome.proofs.base import (
+    TOKEN_COMMITMENT_BYTES,
+    FloatArray,
+    IntArray,
+    ProofValidationError,
+    token_commitment,
+)
 
-_INT8 = struct.Struct("b")
+_TOKEN_DOMAIN = b"pome-projection-v0.2:"
 
 
 class ProjectionEngine:
-    """Random-projection fingerprints with a drift-margin quantization step."""
+    """Experimental random-projection fingerprints seeded by a manifest digest."""
+
+    system_name: str = "pome-projection"
+    system_version: str = "0.2"
 
     def __init__(
         self,
+        *,
+        manifest_seed: str,
         chunk_size: int = 32,
-        n_projections: int = 8,
+        n_projections: int = 16,
         hidden_dim: int = 2048,
-        manifest_seed: str = "pome-projection-v1",
         rel_step: float = 0.04,
         max_mismatch_ratio: float = 0.25,
         value_slack: int = 1,
     ) -> None:
+        if not manifest_seed:
+            raise ValueError("manifest_seed must be a non-empty manifest digest or nonce")
         if chunk_size < 1 or n_projections < 1 or hidden_dim < 1:
             raise ValueError("chunk_size, n_projections, hidden_dim must be positive")
+        if not 0.0 < rel_step < 1.0:
+            raise ValueError("rel_step must be in (0, 1)")
+        if not 0.0 <= max_mismatch_ratio <= 1.0:
+            raise ValueError("max_mismatch_ratio must be in [0, 1]")
+        if value_slack < 0:
+            raise ValueError("value_slack must be non-negative")
         self.chunk_size = chunk_size
         self.n_projections = n_projections
         self.hidden_dim = hidden_dim
@@ -60,10 +66,10 @@ class ProjectionEngine:
     def commit_chunk(self, hidden_states: FloatArray, token_ids: IntArray) -> bytes:
         self._check_shapes(hidden_states, token_ids)
         scores = self._project(hidden_states)
-        out = bytearray(self._token_commitment(token_ids))
+        out = bytearray(token_commitment(token_ids, _TOKEN_DOMAIN))
         for row in scores:
             scale = float(np.max(np.abs(row)))
-            step = scale * self.rel_step if scale > 0 else 1.0
+            step = scale * self.rel_step if scale > 0.0 else 1.0
             q = np.clip(np.rint(row / step), -127, 127).astype(np.int8)
             out.extend(q.tobytes())
         return bytes(out)
@@ -78,19 +84,22 @@ class ProjectionEngine:
         self._check_shapes(hidden_states, token_ids)
         n_positions = hidden_states.shape[0]
         body_len = n_positions * self.n_projections
-        if len(proof) != 4 + body_len:
+        expected_len = TOKEN_COMMITMENT_BYTES + body_len
+        if len(proof) != expected_len:
             raise ProofValidationError(
-                f"proof length {len(proof)} != {4 + body_len} "
+                f"proof length {len(proof)} != {expected_len} "
                 f"(token commitment + {n_positions} x {self.n_projections} projections)"
             )
-        if proof[:4] != self._token_commitment(token_ids):
+        if proof[:TOKEN_COMMITMENT_BYTES] != token_commitment(token_ids, _TOKEN_DOMAIN):
             raise ProofValidationError("token commitment mismatch (transcript tampering)")
-        claimed = np.frombuffer(proof[4:], dtype=np.int8).reshape(n_positions, self.n_projections)
+        claimed = np.frombuffer(proof[TOKEN_COMMITMENT_BYTES:], dtype=np.int8).reshape(
+            n_positions, self.n_projections
+        )
         ref = self._project(hidden_states)
         mismatches = 0
         for i in range(n_positions):
             scale = float(np.max(np.abs(ref[i])))
-            step = scale * self.rel_step if scale > 0 else 1.0
+            step = scale * self.rel_step if scale > 0.0 else 1.0
             q = np.clip(np.rint(ref[i] / step), -127, 127).astype(np.int8)
             bad = np.count_nonzero(
                 np.abs(claimed[i].astype(int) - q.astype(int)) > self.value_slack
@@ -105,25 +114,30 @@ class ProjectionEngine:
 
     # ---------------------------------------------------------------- internal
     def _derive_matrix(self, seed: str) -> NDArray[np.float64]:
-        digest = hashlib.sha256(seed.encode()).digest()
-        state = int.from_bytes(digest[:8], "big")
-        rng = np.random.default_rng(state)
-        mat = rng.choice([-1.0, 1.0], size=(self.n_projections, self.hidden_dim))
-        return mat / np.sqrt(self.hidden_dim)
+        digest = hashlib.sha256(seed.encode("utf-8")).digest()
+        words = [int.from_bytes(digest[i : i + 4], "big") for i in range(0, 32, 4)]
+        rng = np.random.default_rng(np.random.SeedSequence(words))
+        mat: NDArray[np.float64] = rng.choice(
+            np.array([-1.0, 1.0], dtype=np.float64),
+            size=(self.n_projections, self.hidden_dim),
+        )
+        result: NDArray[np.float64] = mat / np.sqrt(float(self.hidden_dim))
+        return result
 
     def _project(self, hidden_states: FloatArray) -> NDArray[np.float64]:
         hs = np.asarray(hidden_states, dtype=np.float64)
-        return hs @ self._projections.T
+        proj: NDArray[np.float64] = np.matmul(hs, self._projections.T)
+        return proj
 
     def _check_shapes(self, hidden_states: FloatArray, token_ids: IntArray) -> None:
         hs = np.asarray(hidden_states)
         if hs.ndim != 2:
             raise ValueError("hidden_states must be [n_tokens, hidden_dim]")
+        if hs.shape[0] < 1 or hs.shape[0] > self.chunk_size:
+            raise ValueError(
+                f"chunk length {hs.shape[0]} out of range [1, {self.chunk_size}]"
+            )
         if hs.shape[1] != self.hidden_dim:
             raise ValueError(f"hidden_dim {hs.shape[1]} != engine {self.hidden_dim}")
         if hs.shape[0] != np.asarray(token_ids).shape[0]:
             raise ValueError("token count mismatch between hidden states and token ids")
-
-    def _token_commitment(self, token_ids: IntArray) -> bytes:
-        blob = b"".join(struct.pack("<I", int(t)) for t in np.asarray(token_ids).tolist())
-        return hashlib.sha256(blob).digest()[:4]

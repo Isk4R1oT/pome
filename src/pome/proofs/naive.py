@@ -1,43 +1,46 @@
-"""Reference proof engine: quantized top-k (index, value) pairs.
+"""Reference proof engine: set-based quantized top-k magnitude (index, value) pairs.
 
-Design goals: (1) honest float drift between implementations (vLLM vs HF
-bf16 kernels) must stay inside tolerance; (2) any weight/prompt substitution
-must move activations outside tolerance — which requires binding BOTH the
-top-k indices (which neurons fired; model-specific) and their values.
-Indices alone discriminate models strongly; values alone do not, because
-top-k values are all near the row max and per-row scaling collapses them.
-This was an empirically discovered flaw of the first value-only version:
-a ghost model passed when only normalized values were compared.
+Design goals:
+1. Honest float drift between implementations (vLLM vs HF bf16 kernels) stays
+   inside tolerance without rank-boundary cascading: top-k entries are matched
+   by neuron index (set intersection) rather than sorted slot position, so a
+   single rank-k / rank-(k+1) tie flip counts as 1 mismatch instead of k.
+2. Top-k selects neurons by absolute magnitude |h_i|, matching the per-row
+   max(|h|) normalization and capturing both positive and negative outliers.
+3. Any weight or prompt substitution moves activations outside tolerance.
 
-Proof layout per chunk: 4-byte token commitment, then per position `top_k`
-entries of (uint16 index, int8 quantized value). Values are quantized
-relative to the row max with step `rel_step`; an element mismatches when the
-index differs or the quantized value differs by more than 1 bin. Validation
-enforces an element mismatch budget (`max_mismatch_ratio`).
-
-Calibration on live data (RTX 3090, Qwen3-1.7B bf16, vLLM 0.34 capture vs
-HF reference): value-only 5% bins gave 15.6% flips; with indices and
-step=8%/budget=15% the honest path passes while foreign activations mismatch
-near 100%.
+Proof layout per chunk: 16-byte domain-separated SHA-256 token commitment,
+then per position `k = min(top_k, hidden_dim)` entries of
+`(uint16 index, int8 quantized value)` (3 bytes/entry).
 """
 
 from __future__ import annotations
 
-import hashlib
 import struct
 
 import numpy as np
 from numpy.typing import NDArray
 
-from pome.proofs.base import FloatArray, IntArray, ProofValidationError
+from pome.proofs.base import (
+    TOKEN_COMMITMENT_BYTES,
+    FloatArray,
+    IntArray,
+    ProofValidationError,
+    token_commitment,
+)
 
 _Q_MAX = 100
 _UINT16 = struct.Struct(">H")
+_INT8 = struct.Struct("b")
 _ENTRY_SIZE = 3  # uint16 index + int8 value
+_TOKEN_DOMAIN = b"pome-naive-v0.2:"
 
 
 class NaiveCongruenceEngine:
-    """Top-k (index, value) proofs with an element mismatch budget."""
+    """Set-based top-k magnitude (index, value) proofs with an element mismatch budget."""
+
+    system_name: str = "pome-naive"
+    system_version: str = "0.2"
 
     def __init__(
         self,
@@ -51,6 +54,10 @@ class NaiveCongruenceEngine:
             raise ValueError("chunk_size and top_k must be positive")
         if not 0.0 < rel_step < 1.0:
             raise ValueError("rel_step must be in (0, 1)")
+        if not 0.0 <= max_mismatch_ratio <= 1.0:
+            raise ValueError("max_mismatch_ratio must be in [0, 1]")
+        if value_slack < 0:
+            raise ValueError("value_slack must be non-negative")
         self.chunk_size = chunk_size
         self.top_k = top_k
         self.rel_step = rel_step
@@ -61,11 +68,11 @@ class NaiveCongruenceEngine:
     def commit_chunk(self, hidden_states: FloatArray, token_ids: IntArray) -> bytes:
         self._check_shapes(hidden_states, token_ids)
         indices, values = self._topk(np.asarray(hidden_states, dtype=np.float64))
-        out = bytearray(self._token_commitment(token_ids))
+        out = bytearray(token_commitment(token_ids, _TOKEN_DOMAIN))
         for row_idx, row_vals in zip(indices, values, strict=True):
             for idx, q in zip(row_idx, row_vals, strict=True):
                 out.extend(_UINT16.pack(int(idx)))
-                out.append(int(q) & 0xFF)
+                out.extend(_INT8.pack(int(q)))
         return bytes(out)
 
     # ---------------------------------------------------------------- verifier
@@ -76,33 +83,44 @@ class NaiveCongruenceEngine:
         token_ids: IntArray,
     ) -> None:
         self._check_shapes(hidden_states, token_ids)
-        n_positions = hidden_states.shape[0]
-        body_len = n_positions * self.top_k * _ENTRY_SIZE
-        if len(proof) != 4 + body_len:
+        hs = np.asarray(hidden_states, dtype=np.float64)
+        n_positions, hidden_dim = hs.shape
+        k = min(self.top_k, hidden_dim)
+        body_len = n_positions * k * _ENTRY_SIZE
+        expected_len = TOKEN_COMMITMENT_BYTES + body_len
+        if len(proof) != expected_len:
             raise ProofValidationError(
-                f"proof length {len(proof)} != {4 + body_len} "
-                f"(token commitment + {n_positions} positions x {self.top_k} pairs)"
+                f"proof length {len(proof)} != {expected_len} "
+                f"(token commitment + {n_positions} positions x {k} pairs)"
             )
-        if proof[:4] != self._token_commitment(token_ids):
+        if proof[:TOKEN_COMMITMENT_BYTES] != token_commitment(token_ids, _TOKEN_DOMAIN):
             raise ProofValidationError("token commitment mismatch (transcript tampering)")
-        ref_indices, ref_values = self._topk(np.asarray(hidden_states, dtype=np.float64))
+
+        ref_indices, ref_values = self._topk(hs)
         mismatches = 0
-        offset = 4
+        offset = TOKEN_COMMITMENT_BYTES
         for row in range(n_positions):
-            for j in range(min(self.top_k, ref_indices.shape[1])):
+            ref_map = {
+                int(ref_indices[row, j]): int(ref_values[row, j]) for j in range(k)
+            }
+            seen_claimed: set[int] = set()
+            for _ in range(k):
                 claimed_idx = _UINT16.unpack(proof[offset : offset + 2])[0]
-                claimed_q = struct.unpack("b", proof[offset + 2 : offset + 3])[0]
+                claimed_q = _INT8.unpack(proof[offset + 2 : offset + 3])[0]
                 offset += _ENTRY_SIZE
-                if (
-                    claimed_idx != int(ref_indices[row, j])
-                    or abs(claimed_q - int(ref_values[row, j])) > self.value_slack
-                ):
+                if claimed_idx in seen_claimed:
                     mismatches += 1
-        budget = int(self.max_mismatch_ratio * n_positions * self.top_k)
+                    continue
+                seen_claimed.add(claimed_idx)
+                ref_q = ref_map.get(claimed_idx)
+                if ref_q is None or abs(claimed_q - ref_q) > self.value_slack:
+                    mismatches += 1
+
+        total = n_positions * k
+        budget = int(self.max_mismatch_ratio * total)
         if mismatches > budget:
             raise ProofValidationError(
-                f"activation mismatch on {mismatches}/{n_positions * self.top_k} entries "
-                f"(budget {budget})"
+                f"activation mismatch on {mismatches}/{total} entries (budget {budget})"
             )
 
     # ---------------------------------------------------------------- internal
@@ -110,23 +128,26 @@ class NaiveCongruenceEngine:
         hs = np.asarray(hidden_states)
         if hs.ndim != 2:
             raise ValueError("hidden_states must be [n_tokens, hidden_dim]")
+        if hs.shape[0] < 1 or hs.shape[0] > self.chunk_size:
+            raise ValueError(
+                f"chunk length {hs.shape[0]} out of range [1, {self.chunk_size}]"
+            )
+        if hs.shape[1] < 1 or hs.shape[1] > 65535:
+            raise ValueError(f"hidden_dim {hs.shape[1]} must be in [1, 65535]")
         if hs.shape[0] != np.asarray(token_ids).shape[0]:
             raise ValueError("token count mismatch between hidden states and token ids")
 
     def _topk(self, hs: NDArray[np.float64]) -> tuple[NDArray[np.int64], NDArray[np.int16]]:
         k = min(self.top_k, hs.shape[1])
-        top_idx = np.argpartition(-hs, kth=k - 1, axis=1)[:, :k]
+        abs_hs = np.abs(hs)
+        top_idx = np.argpartition(-abs_hs, kth=k - 1, axis=1)[:, :k]
         indices = np.sort(top_idx, axis=1)
-        values = np.zeros((hs.shape[0], self.top_k), dtype=np.int16)
+        values = np.zeros((hs.shape[0], k), dtype=np.int16)
         for row in range(hs.shape[0]):
             row_vals = hs[row, indices[row]]
-            scale = float(np.max(np.abs(hs[row]))) * self.rel_step
+            scale = float(np.max(abs_hs[row])) * self.rel_step
             if scale == 0.0:
                 continue
             q = np.rint(row_vals / scale)
-            values[row, :k] = np.clip(q, -_Q_MAX, _Q_MAX).astype(np.int16)
+            values[row] = np.clip(q, -_Q_MAX, _Q_MAX).astype(np.int16)
         return indices, values
-
-    def _token_commitment(self, token_ids: IntArray) -> bytes:
-        blob = b"".join(struct.pack("<I", int(t)) for t in np.asarray(token_ids).tolist())
-        return hashlib.sha256(blob).digest()[:4]

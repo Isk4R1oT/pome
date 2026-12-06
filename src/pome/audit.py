@@ -1,17 +1,15 @@
-"""Adaptive audit: reputation-scheduled verification (docs/03, speeds 2–3).
+"""Adaptive audit: reputation-scheduled verification (docs/03, speeds 2-3).
 
-The auditor decides, per response, whether to run full independent
-verification now (on-demand), with probability proportional to node
-reputation (speed 2), or never (trusting the envelope alone is NOT an
-option — speed 1 deterrence only). Economics from docs/03: rational honesty
-holds when S >= Delta/(s+a); the audit scheduler implements s (and a via
-on-demand flags).
+Uses cryptographically secure randomness (`secrets.SystemRandom`) so providers
+cannot predict which responses will be audited.
 """
 
 from __future__ import annotations
 
-import random
+import secrets
 from dataclasses import dataclass, field
+
+_CSPRNG = secrets.SystemRandom()
 
 
 @dataclass(frozen=True)
@@ -46,7 +44,7 @@ class Auditor:
     def should_audit(self, operator: str, force: bool = False) -> bool:
         if force:
             return True
-        return random.random() < self.state(operator).rate
+        return _CSPRNG.random() < self.state(operator).rate
 
     def on_clean(self, operator: str) -> None:
         st = self.state(operator)

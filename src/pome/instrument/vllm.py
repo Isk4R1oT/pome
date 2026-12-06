@@ -1,19 +1,12 @@
-"""vLLM adapter: thin wiring of ProofCapture into a vLLM serving process.
+"""Offline/eager vLLM wrapper wiring `ProofCapture` to `ResponseEnvelope`.
 
-Not runnable without a GPU + vLLM install; kept in-repo so the integration
-contract is reviewable and the GPU phase starts from code, not from scratch.
-
-Integration points (vLLM 0.32-era layout):
-- offline/embedding path: wrap the model before `LLM.generate`, feed hidden
-  rows to the capture from the same hook used by toploc-experiments;
-- serving path (OpenAI server): a custom `LogitsProcessor`-adjacent hook is
-  NOT sufficient — proofs need last hidden states, so the integration point
-  is the model wrapper (same as offline). The OpenAI-facing envelope assembly
-  happens in the serving wrapper around each request.
+For high-throughput serving under CUDA graphs and continuous batching, use
+`pome.instrument.vllm_plugin` (activated via `POME_ENABLE=1`).
 """
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from typing import Any
 
 from pome.envelope import ResponseEnvelope, request_digest
@@ -22,7 +15,7 @@ from pome.manifest import ModelManifest
 
 
 class VLLMProofWrapper:
-    """Holds capture state for one engine instance and assembles envelopes."""
+    """Holds capture state for one eager engine instance and assembles envelopes."""
 
     def __init__(self, capture: ProofCapture, manifest: ModelManifest) -> None:
         self._capture = capture
@@ -31,12 +24,17 @@ class VLLMProofWrapper:
     def build_envelope(
         self,
         prompt_token_ids: list[int],
+        generated_token_ids: list[int],
         sampling_params: dict[str, Any],
         nonce: str,
         engine_version: str,
         gpu: str,
+        *,
+        client_nonce: str = "",
+        prev_ref: str = "",
     ) -> ResponseEnvelope:
-        chunks = self._capture.finalize()
+        rows = self._capture.take_rows()
+        chunks = self._capture.build_chunks(rows, generated_token_ids)
         return ResponseEnvelope.assemble(
             manifest_ref=self._manifest_ref,
             request_digest=request_digest(prompt_token_ids, sampling_params),
@@ -46,10 +44,10 @@ class VLLMProofWrapper:
             engine_version=engine_version,
             engine_gpu=gpu,
             issued_at=_utc_now(),
+            client_nonce=client_nonce,
+            prev_ref=prev_ref,
         )
 
 
 def _utc_now() -> str:
-    from datetime import UTC, datetime
-
     return datetime.now(tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
