@@ -26,6 +26,8 @@ The trust tier is **always derived independently by the client verifier**; `tier
 
 ## Architecture
 
+![PoME v0.2 Verification Architecture](docs/img/fig1_architecture.png)
+
 ```text
 src/pome/
 ├── manifest.py          # ModelManifest: domain-separated Merkle root, JWS (Ed25519), ProofProfile
@@ -140,7 +142,11 @@ Measured end-to-end on a single **NVIDIA L4 (22 GB VRAM)** against live **Huggin
 - **Chunked prefill & concurrency alignment:** `>1024`-token prompt split across 3+ prefill chunks captured exact `(32, 4096)` output rows; 3 concurrent identical prompts produced 3 isolated `.npy` files with `max_abs_diff = 0.0`.
 - **Single-pass $O(L)$ `PrefillReferenceModel` (128 tokens on 8B):** **`101.67 ms`** vs `8,570.67 ms` autoregressive decode (**`84.3×` faster**).
 
+![vLLM 0.34.0 Stock vs PoME Overhead](docs/img/fig4_vllm_overhead.png)
+
 ### Zero-Storage Verification (`0 GB` on Verifier, Live HF HTTP `206 Range`)
+
+![PoRW Latency Across Memory Tiers](docs/img/fig3_porw_bandwidth.png)
 
 - **PoRW (VRAM Residency, 12 rounds, `1,987 MB` real weights):** GPU VRAM **`30.68 ms`** vs CPU RAM `89.34 ms` (**2.9× slower**), PCIe H2D-RAM `229.61 ms` (**7.5× slower**), cold NVMe SSD `1,872.15 ms` (**61.0× slower**). Verifier fetches **`240.0 KB`** from HF Hub (`1.07 s`).
 - **PoLE (Full-Depth Layer Audit, `1.33 MB` = `0.008%` of 16 GB model, `3.5 s` cold over HF Hub):**
@@ -148,6 +154,8 @@ Measured end-to-end on a single **NVIDIA L4 (22 GB VRAM)** against live **Huggin
   - **Co-residency ghost attack** (both 8B + 0.6B in 16.38 GB VRAM; passes standalone PoRW): **CAUGHT** immediately.
   - **Silent quantization downgrade:** **INT8 per-channel** (`rel_rms = 0.0082–0.0116`), **FP8 E4M3** (`0.0207–0.0337`), and **INT4-g128** (`0.116–0.152`) — **all CAUGHT**.
   - **Hidden LoRA (`r = 16`):** caught at `rel ≥ 0.03` Frobenius norm (`0.0224+`).
+
+![PoLE Silent Quantization and LoRA Sensitivity](docs/img/fig2_pole_sensitivity.png)
 
 ## Current Status & Honest Boundaries
 
