@@ -55,8 +55,14 @@ def main() -> None:
 
     from pome.instrument import vllm_plugin
 
+    extra_tokens = shlex.split(args.extra) if args.extra else []
+    arch = _first_architecture(
+        args.model,
+        trust_remote_code=("--trust-remote-code" in extra_tokens),
+    )
+    env["POME_TARGET_ARCH"] = arch
+    os.environ["POME_TARGET_ARCH"] = arch
     vllm_plugin.register()
-    arch = _first_architecture(args.model)
 
     overrides_dict: dict[str, Any] = {"architectures": ["PoME" + arch]}
     if args.hf_extra:
@@ -92,10 +98,24 @@ def main() -> None:
     os.execvpe("vllm", cmd, env)  # noqa: S606
 
 
-def _first_architecture(model: str) -> str:
+def _first_architecture(model: str, *, trust_remote_code: bool = False) -> str:
+    local_cfg = Path(model) / "config.json"
+    if local_cfg.is_file():
+        data = json.loads(local_cfg.read_text(encoding="utf-8"))
+        if data.get("architectures"):
+            return str(data["architectures"][0])
+    try:
+        from huggingface_hub import hf_hub_download  # type: ignore[import-not-found]
+
+        cfg_path = hf_hub_download(model, "config.json")
+        data = json.loads(Path(cfg_path).read_text(encoding="utf-8"))
+        if data.get("architectures"):
+            return str(data["architectures"][0])
+    except Exception:  # noqa: BLE001
+        pass
     from transformers import AutoConfig
 
-    config = AutoConfig.from_pretrained(model)
+    config = AutoConfig.from_pretrained(model, trust_remote_code=trust_remote_code)
     return str(config.architectures[0])
 
 

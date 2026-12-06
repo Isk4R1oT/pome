@@ -61,14 +61,22 @@ _PROF: dict[str, float] = {
 
 _DEFAULT_ARCHITECTURES: list[tuple[str, str]] = [
     ("vllm.model_executor.models.qwen3", "Qwen3ForCausalLM"),
+    ("vllm.model_executor.models.qwen3_moe", "Qwen3MoeForCausalLM"),
     ("vllm.model_executor.models.qwen2", "Qwen2ForCausalLM"),
+    ("vllm.model_executor.models.qwen2_moe", "Qwen2MoeForCausalLM"),
     ("vllm.model_executor.models.llama", "LlamaForCausalLM"),
     ("vllm.model_executor.models.mistral", "MistralForCausalLM"),
+    ("vllm.model_executor.models.mixtral", "MixtralForCausalLM"),
+    ("vllm.model_executor.models.olmo2", "Olmo2ForCausalLM"),
     ("vllm.model_executor.models.gemma2", "Gemma2ForCausalLM"),
     ("vllm.model_executor.models.gemma3", "Gemma3ForCausalLM"),
     ("vllm.model_executor.models.deepseek_v2", "DeepseekV2ForCausalLM"),
     ("vllm.model_executor.models.deepseek_v3", "DeepseekV3ForCausalLM"),
     ("vllm.model_executor.models.phi3", "Phi3ForCausalLM"),
+    ("vllm.model_executor.models.granite", "GraniteForCausalLM"),
+    ("vllm.model_executor.models.falcon_h1", "FalconH1ForCausalLM"),
+    ("vllm.model_executor.models.jamba", "JambaForCausalLM"),
+    ("vllm.model_executor.models.bamba", "BambaForCausalLM"),
 ]
 
 
@@ -534,10 +542,19 @@ def _patch_model_runner() -> None:
     _PATCHED = True
 
 
+_PRIMARY_CLAIMED = False
+
+
 def _make_wrapper(base_cls: type[Any]) -> type[Any]:
     class PoMEWrapper(base_cls):  # type: ignore[misc]
         def __init__(self, *, vllm_config: Any, prefix: str = "") -> None:
+            global _PRIMARY_CLAIMED  # noqa: PLW0603
             super().__init__(vllm_config=vllm_config, prefix=prefix)
+            if _PRIMARY_CLAIMED or "draft" in prefix.lower():
+                self._pome_is_target = False
+                return
+            _PRIMARY_CLAIMED = True
+            self._pome_is_target = True
             max_seqs = 64
             with suppress(Exception):
                 max_seqs = max(8, int(vllm_config.scheduler_config.max_num_seqs))
@@ -559,6 +576,8 @@ def _make_wrapper(base_cls: type[Any]) -> type[Any]:
 
         def forward(self, *args: Any, **kwargs: Any) -> Any:
             y = super().forward(*args, **kwargs)
+            if not getattr(self, "_pome_is_target", False):
+                return y
             yf = y[0] if isinstance(y, tuple) else y
             if not isinstance(yf, torch.Tensor) or yf.dim() < 2 or not yf.is_cuda:
                 return y
@@ -603,7 +622,7 @@ def register() -> None:
                 mod_name, cls_name = spec.split(":", 1)
                 candidates.append((mod_name.strip(), cls_name.strip()))
 
-    registered = False
+    registered_names: set[str] = set()
     for module_name, cls_name in candidates:
         try:
             module = importlib.import_module(module_name)
@@ -611,8 +630,18 @@ def register() -> None:
         except (ImportError, AttributeError):
             continue
         ModelRegistry.register_model(f"PoME{cls_name}", _make_wrapper(base_cls))
-        registered = True
-    if registered:
+        registered_names.add(cls_name)
+
+    # Dynamic universal fallback: wrap any vLLM-supported architecture passed in POME_TARGET_ARCH
+    target_arch = os.environ.get("POME_TARGET_ARCH", "").strip()
+    if target_arch and target_arch not in registered_names:
+        with suppress(Exception):
+            dyn_cls = ModelRegistry._try_load_model_cls(target_arch)
+            if isinstance(dyn_cls, type):
+                ModelRegistry.register_model(f"PoME{target_arch}", _make_wrapper(dyn_cls))
+                registered_names.add(target_arch)
+
+    if registered_names:
         _patch_model_runner()
 
 

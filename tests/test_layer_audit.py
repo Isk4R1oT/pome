@@ -264,3 +264,125 @@ def test_pole_over_real_http_206_range_server(tmp_path: Path) -> None:
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_pole_sparse_moe_and_fused_qkv_and_post_norm(tmp_path: Path) -> None:
+    """Zero-storage PoLE verifies Sparse MoE (PoLE-MoE), fused QKV/GateUp, and Post-Norm."""
+    from pome.layer_audit import LayerTrace, MoeTokenOpening, causal_gqa_attention, rms_norm, silu
+
+    cfg = TransformerArchConfig(
+        num_hidden_layers=2,
+        hidden_size=16,
+        intermediate_size=24,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        vocab_size=32,
+        num_experts=8,
+        num_experts_per_tok=2,
+        moe_intermediate_size=12,
+        norm_topk_prob=True,
+    )
+    rng = np.random.default_rng(123)
+    hd = cfg.resolved_head_dim
+    q_dim = cfg.num_attention_heads * hd
+    kv_dim = cfg.num_key_value_heads * hd
+    w: dict[str, np.ndarray] = {
+        "model.embed_tokens.weight": rng.normal(0, 0.2, (cfg.vocab_size, 16)).astype(np.float32),
+        "model.norm.weight": np.ones(16, dtype=np.float32),
+        "lm_head.weight": rng.normal(0, 0.2, (cfg.vocab_size, 16)).astype(np.float32),
+    }
+    for l_idx in range(cfg.num_hidden_layers):
+        p = f"model.layers.{l_idx}"
+        w[f"{p}.input_layernorm.weight"] = np.ones(16, dtype=np.float32)
+        w[f"{p}.post_attention_layernorm.weight"] = np.ones(16, dtype=np.float32)
+        w[f"{p}.self_attn.qkv_proj.weight"] = rng.normal(0, 0.1, (q_dim + 2 * kv_dim, 16)).astype(
+            np.float32
+        )
+        w[f"{p}.self_attn.o_proj.weight"] = rng.normal(0, 0.1, (16, q_dim)).astype(np.float32)
+        w[f"{p}.mlp.gate.weight"] = rng.normal(0, 0.3, (cfg.num_experts, 16)).astype(np.float32)
+        for e in range(cfg.num_experts):
+            w[f"{p}.mlp.experts.{e}.gate_proj.weight"] = rng.normal(0, 0.1, (12, 16)).astype(
+                np.float32
+            )
+            w[f"{p}.mlp.experts.{e}.up_proj.weight"] = rng.normal(0, 0.1, (12, 16)).astype(
+                np.float32
+            )
+            w[f"{p}.mlp.experts.{e}.down_proj.weight"] = rng.normal(0, 0.1, (16, 12)).astype(
+                np.float32
+            )
+
+    shard = tmp_path / "moe.safetensors"
+    write_safetensors(shard, {k: (v, "F32") for k, v in w.items()})
+    store = _load_local_store([shard])
+
+    seq = [2, 5, 7, 11]
+    h = w["model.embed_tokens.weight"][seq]
+    states = [h.copy()]
+    qs, ks, vs, a_outs, m_mids, moe_ops = [], [], [], [], [], []
+    for l_idx in range(cfg.num_hidden_layers):
+        p = f"model.layers.{l_idx}"
+        u_a = rms_norm(h, w[f"{p}.input_layernorm.weight"], cfg.rms_norm_eps)
+        qkv = (u_a @ w[f"{p}.self_attn.qkv_proj.weight"].T).astype(np.float32)
+        q = qkv[:, :q_dim]
+        k = qkv[:, q_dim : q_dim + kv_dim]
+        v = qkv[:, q_dim + kv_dim :]
+        ctx = causal_gqa_attention(q, k, v, cfg)
+        ao = (ctx @ w[f"{p}.self_attn.o_proj.weight"].T).astype(np.float32)
+        h_mid = (h + ao).astype(np.float32)
+        u_m = rms_norm(h_mid, w[f"{p}.post_attention_layernorm.weight"], cfg.rms_norm_eps)
+        rl = u_m @ w[f"{p}.mlp.gate.weight"].T
+        rl_s = rl - np.max(rl, axis=-1, keepdims=True)
+        rp = np.exp(rl_s) / np.sum(np.exp(rl_s), axis=-1, keepdims=True)
+        h_next = h_mid.copy()
+        pos_map: dict[int, MoeTokenOpening] = {}
+        for pos in range(len(seq)):
+            top_e = tuple(int(x) for x in np.argsort(-rp[pos])[:2].tolist())
+            raw_w = np.array([rp[pos, e] for e in top_e], dtype=np.float64)
+            norm_w = tuple(float(x) for x in (raw_w / np.sum(raw_w)).tolist())
+            mids = []
+            for slot_k, eid in enumerate(top_e):
+                g_v = u_m[pos] @ w[f"{p}.mlp.experts.{eid}.gate_proj.weight"].T
+                u_v = u_m[pos] @ w[f"{p}.mlp.experts.{eid}.up_proj.weight"].T
+                mid_k = (silu(g_v.astype(np.float32)) * u_v.astype(np.float32)).astype(np.float32)
+                mids.append(mid_k)
+                h_next[pos] += float(norm_w[slot_k]) * (
+                    mid_k @ w[f"{p}.mlp.experts.{eid}.down_proj.weight"].T
+                )
+            pos_map[pos] = MoeTokenOpening(pos, top_e, norm_w, np.stack(mids))
+        h = h_next.astype(np.float32)
+        states.append(h.copy())
+        qs.append(q)
+        ks.append(k)
+        vs.append(v)
+        a_outs.append(ao)
+        m_mids.append(np.empty((0, 0), dtype=np.float32))
+        moe_ops.append(pos_map)
+
+    fn = rms_norm(h, w["model.norm.weight"], cfg.rms_norm_eps)
+    logits = (fn @ w["lm_head.weight"].T).astype(np.float32)
+    gen = [int(np.argmax(logits[2])), int(np.argmax(logits[3]))]
+    trace = LayerTrace(states, fn, qs, ks, vs, a_outs, m_mids, logits, layer_moe_openings=moe_ops)
+    commit = build_layer_commitment(
+        manifest_ref="m" * 64,
+        request_digest="r" * 64,
+        prompt_token_ids=[2, 5, 7],
+        generated_token_ids=[11, gen[1]],
+        trace=trace,
+    )
+    ch = derive_layer_challenge(commit, cfg, num_row_probes=4)
+    op = open_layer_audit(commit, ch, trace)
+    res = verify_layer_audit(commit, ch, op, cfg, store)
+    assert res.passed, res.reason
+
+    # Negative check: swap an unrouted expert into MoeTokenOpening -> REJECTED
+    bad_mo = op.moe_openings[0]
+    wrong_eid = next(e for e in range(cfg.num_experts) if e not in bad_mo.expert_ids)
+    forged_mo = MoeTokenOpening(
+        bad_mo.seq_pos,
+        (wrong_eid, bad_mo.expert_ids[1]),
+        bad_mo.expert_weights,
+        bad_mo.expert_mids,
+    )
+    bad_op = type(op)(**{**op.__dict__, "moe_openings": (forged_mo, *op.moe_openings[1:])})
+    res_bad = verify_layer_audit(commit, ch, bad_op, cfg, store)
+    assert not res_bad.passed
