@@ -132,9 +132,7 @@ def _reset_step() -> None:
 def _ingest_rows(rows: np.ndarray, step: _Step) -> None:
     if step.row_slot is None:
         return
-    positions = (
-        step.row_pos.tolist() if step.row_pos is not None else [None] * len(step.row_slot)
-    )
+    positions = step.row_pos.tolist() if step.row_pos is not None else [None] * len(step.row_slot)
     for i in range(min(len(step.row_slot), len(rows))):
         req_id = step.slot_to_req.get(int(step.row_slot[i]))
         if req_id is None:
@@ -299,6 +297,15 @@ def _resolve_row_slots(
         counts = np.diff(np.asarray(cu_np, dtype=np.int64))
         if int(counts.sum()) == n_logits and len(counts) == len(idx_mapping):
             return np.repeat(idx_mapping, counts), False
+    cu_dev = getattr(input_batch, "cu_num_logits", None)
+    if cu_dev is not None and _BUFFERS is not None:
+        import torch
+        from vllm.v1.worker.gpu.input_batch import expand_idx_mapping
+
+        idx_mapping_t = torch.as_tensor(idx_mapping, device=_BUFFERS.idx.device)
+        decode_query_len = int(getattr(runner, "decode_query_len", 1))
+        expanded, _local = expand_idx_mapping(idx_mapping_t, n_logits, cu_dev, decode_query_len)
+        return np.asarray(expanded.cpu().numpy()).reshape(-1), False
     return idx_mapping[:n_logits], False
 
 
@@ -389,9 +396,7 @@ def _collect_staged(block: bool = False) -> None:
                 continue
             rows = _tensor_to_f32_numpy(_BUFFERS.rows_ring[staged.slot][: staged.n])
             if staged.has_pos:
-                staged.step.row_pos = (
-                    _BUFFERS.pos_ring[staged.slot][: staged.n].numpy().copy()
-                )
+                staged.step.row_pos = _BUFFERS.pos_ring[staged.slot][: staged.n].numpy().copy()
             else:
                 staged.step.row_pos = None
             _dbg("drain", rows=staged.n, spec=staged.step.spec)
@@ -438,9 +443,7 @@ def _drain() -> None:
                 staged.event.synchronize()
                 rows = _tensor_to_f32_numpy(_BUFFERS.rows_ring[slot][: staged.n])
                 if staged.has_pos:
-                    staged.step.row_pos = (
-                        _BUFFERS.pos_ring[slot][: staged.n].numpy().copy()
-                    )
+                    staged.step.row_pos = _BUFFERS.pos_ring[slot][: staged.n].numpy().copy()
                 else:
                     staged.step.row_pos = None
                 _ingest_rows(rows, staged.step)

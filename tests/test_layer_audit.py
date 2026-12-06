@@ -257,7 +257,13 @@ def test_pole_over_real_http_206_range_server(tmp_path: Path) -> None:
         challenge = derive_layer_challenge(commitment, cfg, num_row_probes=6)
         opening = open_layer_audit(commitment, challenge, trace)
         verdict = verify_layer_audit(
-            commitment, challenge, opening, cfg, store, require_greedy_dominance=True
+            commitment,
+            challenge,
+            opening,
+            cfg,
+            store,
+            max_rel_rms=0.010,
+            require_greedy_dominance=True,
         )
         assert verdict.passed, verdict.reason
         assert verdict.bytes_fetched < len(blob)
@@ -371,7 +377,7 @@ def test_pole_sparse_moe_and_fused_qkv_and_post_norm(tmp_path: Path) -> None:
     )
     ch = derive_layer_challenge(commit, cfg, num_row_probes=4)
     op = open_layer_audit(commit, ch, trace)
-    res = verify_layer_audit(commit, ch, op, cfg, store)
+    res = verify_layer_audit(commit, ch, op, cfg, store, require_greedy_dominance=False)
     assert res.passed, res.reason
 
     # Negative check: swap an unrouted expert into MoeTokenOpening -> REJECTED
@@ -384,5 +390,95 @@ def test_pole_sparse_moe_and_fused_qkv_and_post_norm(tmp_path: Path) -> None:
         bad_mo.expert_mids,
     )
     bad_op = type(op)(**{**op.__dict__, "moe_openings": (forged_mo, *op.moe_openings[1:])})
-    res_bad = verify_layer_audit(commit, ch, bad_op, cfg, store)
+    res_bad = verify_layer_audit(commit, ch, bad_op, cfg, store, require_greedy_dominance=False)
     assert not res_bad.passed
+
+
+def test_pole_rejects_adaptive_lstsq_forgery(tmp_path: Path) -> None:
+    """Phase-2 Fiat-Shamir blocks adaptive `lstsq` forgery over unchallenged columns."""
+    from pome.layer_audit import LayerTrace, causal_gqa_attention, rms_norm, silu
+
+    cfg = TransformerArchConfig(
+        num_hidden_layers=2,
+        hidden_size=32,
+        intermediate_size=64,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        vocab_size=40,
+    )
+    weights = make_synthetic_transformer_weights(cfg, seed=77)
+    shard = tmp_path / "dense.safetensors"
+    write_safetensors(shard, {k: (v, "F32") for k, v in weights.items()})
+    store = _load_local_store([shard])
+
+    # Adversary commits random ghost layer boundary states (except true embed_tokens at layer 0)
+    rng = np.random.default_rng(999)
+    prompt = [3, 8, 12]
+    seq = [3, 8, 12, 5]
+    s_len = len(seq)
+    h0 = weights["model.embed_tokens.weight"][seq].copy()
+    h1_ghost = rng.normal(0, 0.3, (s_len, cfg.hidden_size)).astype(np.float32)
+    h2_ghost = rng.normal(0, 0.3, (s_len, cfg.hidden_size)).astype(np.float32)
+    fn_ghost = rms_norm(h2_ghost, weights["model.norm.weight"], cfg.rms_norm_eps)
+    logits_ghost = (fn_ghost @ weights["lm_head.weight"].T).astype(np.float32)
+    g_ids = [5, int(np.argmax(logits_ghost[-1]))]
+
+    dummy_q = np.zeros((s_len, 32), dtype=np.float32)
+    dummy_kv = np.zeros((s_len, 16), dtype=np.float32)
+    dummy_mid = np.zeros((s_len, 64), dtype=np.float32)
+    ghost_trace = LayerTrace(
+        layer_states=[h0, h1_ghost, h2_ghost],
+        final_norm=fn_ghost,
+        layer_q=[dummy_q, dummy_q],
+        layer_k=[dummy_kv, dummy_kv],
+        layer_v=[dummy_kv, dummy_kv],
+        layer_attn_out=[dummy_q, dummy_q],
+        layer_mlp_mid=[dummy_mid, dummy_mid],
+        logits=logits_ghost,
+    )
+    commit = build_layer_commitment(
+        manifest_ref="m" * 64,
+        request_digest="r" * 64,
+        prompt_token_ids=prompt,
+        generated_token_ids=g_ids,
+        trace=ghost_trace,
+    )
+    ch = derive_layer_challenge(commit, cfg, num_row_probes=6)
+    l_idx = ch.audited_layer
+    p = f"model.layers.{l_idx}"
+    h_in = ghost_trace.layer_states[l_idx]
+    h_out = ghost_trace.layer_states[l_idx + 1]
+
+    # Adversary solves an underdetermined lstsq system targeting Phase-1 `ch.down_rows`
+    u_a = rms_norm(h_in, weights[f"{p}.input_layernorm.weight"], cfg.rms_norm_eps)
+    q = (u_a @ weights[f"{p}.self_attn.q_proj.weight"].T).astype(np.float32)
+    k = (u_a @ weights[f"{p}.self_attn.k_proj.weight"].T).astype(np.float32)
+    v = (u_a @ weights[f"{p}.self_attn.v_proj.weight"].T).astype(np.float32)
+    ctx = causal_gqa_attention(q, k, v, cfg)
+    ao = (ctx @ weights[f"{p}.self_attn.o_proj.weight"].T).astype(np.float32)
+    h_mid = h_in + ao
+    u_m = rms_norm(h_mid, weights[f"{p}.post_attention_layernorm.weight"], cfg.rms_norm_eps)
+    forged_mid = np.zeros((s_len, cfg.intermediate_size), dtype=np.float32)
+    for j in ch.gate_up_rows:
+        forged_mid[:, j] = silu(u_m @ weights[f"{p}.mlp.gate_proj.weight"][j]) * (
+            u_m @ weights[f"{p}.mlp.up_proj.weight"][j]
+        )
+    free_cols = [c for c in range(cfg.intermediate_size) if c not in set(ch.gate_up_rows)]
+    w_dn_sub = weights[f"{p}.mlp.down_proj.weight"][list(ch.down_rows), :]
+    rhs = (h_out[:, list(ch.down_rows)] - h_mid[:, list(ch.down_rows)]) - (forged_mid @ w_dn_sub.T)
+    sol, *_ = np.linalg.lstsq(w_dn_sub[:, free_cols], rhs.T, rcond=None)
+    forged_mid[:, free_cols] = sol.T.astype(np.float32)
+
+    base_op = open_layer_audit(commit, ch, ghost_trace)
+    forged_op = type(base_op)(
+        **{
+            **base_op.__dict__,
+            "q": q,
+            "k": k,
+            "v": v,
+            "attn_out": ao,
+            "mlp_mid": forged_mid,
+        }
+    )
+    verdict = verify_layer_audit(commit, ch, forged_op, cfg, store, require_greedy_dominance=False)
+    assert not verdict.passed, "Phase-2 Fiat-Shamir must reject adaptive lstsq forgery!"

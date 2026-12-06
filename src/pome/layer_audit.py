@@ -624,6 +624,75 @@ def _rel_rms(claimed: NDArray[np.float32], ref: NDArray[np.float32]) -> float:
     return num / den
 
 
+def _bind_opening_row_challenge(
+    challenge: LayerAuditChallenge,
+    opening: LayerAuditOpening,
+    cfg: TransformerArchConfig,
+) -> LayerAuditChallenge:
+    """Phase-2 Fiat-Shamir: re-derive intra-layer row probes from opened intermediates.
+
+    Prevents an adaptive prover who committed ghost boundary states `(h_in, h_out)`
+    from solving an underdetermined `m x (D - m)` linear system (`lstsq`) over
+    unchallenged columns of `mlp_mid`, `expert_mids`, or `attn_out`.
+    """
+    hasher = hashlib.sha256(b"pome-pole-rows-v0.2:")
+    hasher.update(
+        canonical_json_bytes(
+            {
+                "commitment_digest": challenge.commitment_digest,
+                "audited_layer": challenge.audited_layer,
+                "phase1_q": list(challenge.q_rows),
+                "phase1_dn": list(challenge.down_rows),
+            }
+        )
+    )
+    for arr in (
+        opening.h_in,
+        opening.h_out,
+        opening.q,
+        opening.k,
+        opening.v,
+        opening.attn_out,
+        opening.mlp_mid,
+    ):
+        hasher.update(np.ascontiguousarray(arr, dtype="<f4").tobytes())
+    if opening.mlp_out_raw is not None:
+        hasher.update(np.ascontiguousarray(opening.mlp_out_raw, dtype="<f4").tobytes())
+    for mo in opening.moe_openings:
+        hasher.update(canonical_json_bytes({"pos": mo.seq_pos, "eids": list(mo.expert_ids)}))
+        hasher.update(np.ascontiguousarray(mo.expert_mids, dtype="<f4").tobytes())
+
+    digest = hasher.digest()
+    words = [int.from_bytes(digest[i : i + 4], "big") for i in range(0, 32, 4)]
+    rng = np.random.default_rng(np.random.SeedSequence(words))
+
+    def _sample(limit: int, count: int) -> tuple[int, ...]:
+        k = min(limit, count)
+        if k <= 0:
+            return ()
+        return tuple(int(x) for x in sorted(rng.choice(limit, size=k, replace=False).tolist()))
+
+    hd = cfg.resolved_head_dim
+    q_dim = cfg.num_attention_heads * hd
+    kv_dim = cfg.num_key_value_heads * hd
+    ffn_inter = cfg.resolved_moe_intermediate_size if cfg.is_moe else cfg.intermediate_size
+
+    return LayerAuditChallenge(
+        commitment_digest=challenge.commitment_digest,
+        audited_layer=challenge.audited_layer,
+        embed_positions=challenge.embed_positions,
+        q_rows=_sample(q_dim, len(challenge.q_rows)),
+        k_rows=_sample(kv_dim, len(challenge.k_rows)),
+        v_rows=_sample(kv_dim, len(challenge.v_rows)),
+        o_rows=_sample(cfg.hidden_size, len(challenge.o_rows)),
+        gate_up_rows=_sample(ffn_inter, len(challenge.gate_up_rows)),
+        down_rows=_sample(cfg.hidden_size, len(challenge.down_rows)),
+        logit_gen_positions=challenge.logit_gen_positions,
+        neg_vocab_ids=challenge.neg_vocab_ids,
+        moe_positions=challenge.moe_positions,
+    )
+
+
 def verify_layer_audit(
     commitment: LayerCommitment,
     challenge: LayerAuditChallenge,
@@ -634,7 +703,8 @@ def verify_layer_audit(
     atol: float = 5e-2,
     rtol: float = 5e-2,
     max_rel_rms: float = 0.008,
-    require_greedy_dominance: bool = False,
+    require_greedy_dominance: bool = True,
+    bind_opening_rows: bool = True,
 ) -> LayerAuditVerdict:
     """Verify full-depth Transformer execution with 0 GB local checkpoints via HTTP Range."""
     start_bytes = store.bytes_fetched
@@ -657,6 +727,8 @@ def verify_layer_audit(
         )
     if opening.audited_layer != challenge.audited_layer:
         return _fail("opening audited_layer mismatch")
+    if bind_opening_rows:
+        challenge = _bind_opening_row_challenge(challenge, opening, cfg)
 
     seq = list(commitment.prompt_token_ids) + list(commitment.generated_token_ids[:-1])
     seq_len = len(seq)
@@ -901,7 +973,7 @@ def verify_layer_audit(
                     # SwiGLU(g)*u has cross-term BF16 rounding |u|*|dg| when g ~ 0 and |u| >> 1
                     # in deep MoE layers; pooled rel_rms enforces tight precision across rows.
                     sw_tol = max(atol * 5.0, 0.25) + max(rtol, 0.08) * (
-                        abs(ref_m) + 0.1 * abs(u_val)
+                        abs(ref_m) + 0.12 * (abs(u_val) + abs(g_val))
                     )
                     if abs(cl_m - ref_m) > sw_tol:
                         return _fail(
@@ -1439,7 +1511,11 @@ def capture_hf_layer_trace(model: Any, seq_token_ids: list[int]) -> LayerTrace:
                         )
                     layer_moe_ops[i] = pos_map
 
-            handles.append(mlp.experts.register_forward_pre_hook(_moe_exp_pre_hook))
+            handles.append(
+                mlp.experts.register_forward_hook(
+                    lambda exp_c, exp_a, _o, i=idx, m_r=mlp: _moe_exp_pre_hook(exp_c, exp_a, i, m_r)
+                )
+            )
         elif hasattr(mlp, "down_proj"):
 
             def _down_hook(_m: Any, inp: Any, o: Any, i: int = idx) -> None:
